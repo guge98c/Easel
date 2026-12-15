@@ -28,6 +28,8 @@ COPY web/frontend/package.json web/frontend/package-lock.json* ./
 RUN npm ci --registry https://registry.npmjs.org --no-audit --no-fund \
     || npm install --registry https://registry.npmjs.org --no-audit --no-fund
 COPY web/frontend/ ./
+# 前端 index.css 引用了 web/static/dropdown.css（上游写法），构建阶段需要把它放到 /static
+COPY web/static/dropdown.css /static/dropdown.css
 RUN npm run build
 # 产物: /src/dist
 
