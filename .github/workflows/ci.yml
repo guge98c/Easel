@@ -4,10 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # 每天 03:17 UTC 跑一次真实安装。错开整点：整点是 GitHub Actions 的高峰，
-    # 排队时间明显更长。
-    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:
