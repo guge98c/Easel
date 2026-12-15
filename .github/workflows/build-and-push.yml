@@ -2,7 +2,7 @@ name: Build and Push Easel Image
 
 on:
   push:
-    branches: [main, custom]
+    branches: [custom]
   workflow_dispatch:
 
 permissions:
