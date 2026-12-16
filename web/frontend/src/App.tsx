@@ -11,7 +11,6 @@ import TrendsPage from './components/TrendsPage';
 import CalendarPage from './components/CalendarPage';
 import IdeasPage from './components/IdeasPage';
 import PublishPage from './components/PublishingPage';
-import BreakdownPage from './components/BreakdownPage';
 import MaterialsPage from './components/MaterialsPage';
 import SubNav from './components/SubNav';
 import OnboardingWizard from './components/OnboardingWizard';
@@ -807,7 +806,13 @@ export default function App() {
       case 'publish':
         return <PublishPage persona={selectedPersona} />;
       case 'breakdown':
-        return <BreakdownPage persona={selectedPersona} />;
+        // 2026-12-16：内容拆解已于 2026-12-15 移出容器，页面与后端接口一并停用
+        return (
+          <div style={{ padding: 40, color: 'var(--text-secondary, #888)', fontSize: 14, lineHeight: 1.8 }}>
+            该功能已移出容器。<br />
+            内容拆解改在 wechat 侧的 trend-catcher 完成，这里不再提供入口。
+          </div>
+        );
       case 'skills':
         return <SkillPage persona={selectedPersona} />;
       case 'outputs':
