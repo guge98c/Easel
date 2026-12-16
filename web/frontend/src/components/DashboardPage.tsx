@@ -11,7 +11,7 @@ import type { Page } from './Sidebar';
 import { getWhoamiCache, verifyStale } from '../lib/whoami';
 import ContentPanel from './ContentPanel';
 import {
-  IconFire, IconCalendar, IconOutputs, IconChat, IconSkills, IconAccounts,
+  IconFire, IconCalendar, IconOutputs, IconChat, IconAccounts,
   IconIdea, IconPublish,
 } from './icons';
 
@@ -132,7 +132,6 @@ export default function DashboardPage({ persona, onNavigate, onUseTopic }: Dashb
   const quick: { label: string; page: Page; Icon: typeof IconChat }[] = [
     { label: '开始对话', page: 'chat', Icon: IconChat },
     { label: '看热点', page: 'trends', Icon: IconFire },
-    { label: '拆爆款', page: 'breakdown', Icon: IconSkills },
     { label: '记选题', page: 'ideas', Icon: IconIdea },
     { label: '排日历', page: 'calendar', Icon: IconCalendar },
     { label: '去发布', page: 'publish', Icon: IconPublish },
