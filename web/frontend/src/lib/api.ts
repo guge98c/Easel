@@ -1224,32 +1224,90 @@ export function qualityCheck(text: string, source = ''): Promise<QualityCheckRes
   });
 }
 
-// ④ T+N 对照复盘
-export interface RetroRecord {
-  id: string; title: string; platform: string;
-  prediction: { level: string; reads: number; note: string };
-  snapshots: { days: number; actual: { reads: number; likes: number; comments: number; shares: number };
-               at: string }[];
-  verdict?: { status: string; text: string };
-  created_at: string;
+// ④ 发布后数据复盘（T+N）：台账 → 阶段快照 → 基线对照 → 报告
+export interface RetroSchedule {
+  id: string; publication_id: string; tn: string;
+  due_at: string; status: string; captured_at: string | null;
 }
-export function retroRecord(title: string, platform: string, prediction: { level: string; reads: number; note: string }): Promise<{ ok: boolean; count: number }> {
-  return request('/api/retro/record', {
+export interface RetroSnapshot {
+  id: string; publication_id: string; tn: string;
+  reads: number; likes: number; comments: number; collects: number;
+  shares: number; follows: number; note: string; taken_at: string;
+}
+export interface RetroPrediction {
+  reads: number; note: string; deviation: number; verdict: string; text: string;
+}
+export interface RetroActual {
+  reads: number; likes: number; comments: number; collects: number;
+  shares: number; follows: number; engagement_rate: number;
+  bucket: string; bucket_ratio: number | null; bucket_reason: string;
+}
+export interface RetroConclusion {
+  mode: string; stage: string; title: string; platform: string;
+  published_at: string; latest_tn: string;
+  actual: RetroActual;
+  baseline: { sample: number; median: number | null };
+  prediction: RetroPrediction | null;
+  calibration: string;
+  evidence_snapshot_ids: string[];
+  generated_at: string;
+}
+export interface RetroPublication {
+  id: string; title: string; platform: string; profile: string;
+  published_at: string; prediction_reads: number | null; prediction_note: string;
+  source: string; created_at: string;
+  schedules: RetroSchedule[];
+  snapshots: RetroSnapshot[];
+  latest_report: { id: string; stage: string; version_no: number;
+                   created_at: string; conclusion: RetroConclusion } | null;
+}
+export interface RetroOverview {
+  publications: number; snapshots: number; retros_completed: number;
+  snapshots_pending: number; baseline_sample: number; baseline_ready: boolean;
+}
+
+export function retroSync(): Promise<{ ok: boolean; scanned: number; added: number }> {
+  return request('/api/retro/sync', { method: 'POST' });
+}
+export function fetchRetroOverview(): Promise<RetroOverview> {
+  return request('/api/retro/overview');
+}
+export function fetchRetroDue(): Promise<{ records: RetroPublication[] }> {
+  return request('/api/retro/due');
+}
+export function retroAddPublication(payload: {
+  title: string; platform?: string; profile?: string; published_at?: string;
+  prediction_reads?: number | null; prediction_note?: string;
+}): Promise<{ id: string; title: string; published_at: string }> {
+  return request('/api/retro/publication', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, platform, prediction }),
+    body: JSON.stringify(payload),
   });
 }
-export function retroSnapshot(title: string, platform: string, days: number,
-  actual: { reads: number; likes: number; comments: number; shares: number }): Promise<{ ok: boolean; verdict: { status: string; text: string } }> {
-  return request('/api/retro/snapshot', {
+export function retroSetPrediction(pubId: string, reads: number | null,
+  note = ''): Promise<{ ok: boolean }> {
+  return request(`/api/retro/publication/${pubId}/prediction`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, platform, days, actual }),
+    body: JSON.stringify({ reads, note }),
   });
 }
-export function fetchRetroRecords(): Promise<{ records: RetroRecord[] }> {
-  return request('/api/retro/records');
+export function retroCaptureSnapshot(pubId: string, payload: {
+  tn: string; reads: number; likes: number; comments: number;
+  collects: number; shares: number; follows?: number; note?: string;
+}): Promise<{ id: string; tn: string; note: string }> {
+  return request(`/api/retro/publication/${pubId}/snapshot`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+export function retroGenerate(pubId: string): Promise<{
+  id: string; report: RetroConclusion; stage: string;
+  version_no: number; deduplicated: boolean; note: string;
+}> {
+  return request(`/api/retro/publication/${pubId}/report`, { method: 'POST' });
 }
 
 // ⑤ 标题库 + 金句/切片库（拆解副产品，自动归档）

@@ -7146,120 +7146,127 @@ async def api_quality_check(req: QualityCheckRequest):
 
 
 # ══════════════════════════════════════════════════════════════════
-# 新增段 ④ T+N 对照复盘（发布前判断 → T+N 实际快照 → 对照结论）
-# 轻量版：_retro.json 单文件，不引数据库
+# 发布后数据复盘（T+N）
+# 台账 = outputs/_schedule.json 里已发布的条目，对账进 outputs/_retro.db
+# 机制见 web/retro.py（快照只追加 / T+7 定稿 / 跟自己基线比 / 没预测就只记实绩）
+# 旧的 S/A/B/C 档位已废弃，不再有绝对阈值
 # ══════════════════════════════════════════════════════════════════
 
-RETRO_FILE = OUTPUTS_DIR / "_retro.json"
+_retro_ready = False
 
 
-def _read_retro() -> list[dict]:
-    if not RETRO_FILE.is_file():
-        return []
+def _retro():
+    """惰性加载复盘模块：加载失败只让复盘接口降级，不影响整个 app 启动。"""
+    global _retro_ready
+    sys.path.insert(0, os.path.dirname(__file__))
+    import retro as rt  # noqa: E402
+    if not _retro_ready:
+        rt.configure(OUTPUTS_DIR)
+        _retro_ready = True
+    return rt
+
+
+class RetroPredictRequest(BaseModel):
+    reads: int | None = None   # null = 撤掉预测，回到只记实绩
+    note: str = ""
+
+
+class RetroManualRequest(BaseModel):
+    title: str = ""
+    platform: str = ""
+    profile: str = ""
+    published_at: str = ""     # 留空用当前时间
+    prediction_reads: int | None = None
+    prediction_note: str = ""
+
+
+class RetroSnapshotIn(BaseModel):
+    tn: str = ""               # T+1 / T+7
+    reads: int = 0
+    likes: int = 0
+    comments: int = 0
+    collects: int = 0
+    shares: int = 0
+    follows: int = 0
+    note: str = ""
+
+
+@app.post("/api/retro/sync")
+async def api_retro_sync():
+    """把 outputs/_schedule.json 里已发布的条目对账进台账，并补排 T+1 / T+7。"""
     try:
-        d = json.loads(RETRO_FILE.read_text(encoding="utf-8"))
-        return d if isinstance(d, list) else []
-    except Exception:
-        return []
+        return {"ok": True, **_retro().sync_from_schedule(SCHEDULE_FILE)}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"复盘台账不可用：{e}")
 
 
-def _write_retro(records: list[dict]) -> None:
-    OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = RETRO_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(RETRO_FILE)
+@app.get("/api/retro/overview")
+async def api_retro_overview():
+    try:
+        rt = _retro()
+        rt.sync_from_schedule(SCHEDULE_FILE)
+        return rt.overview()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"复盘台账不可用：{e}")
 
 
-def _retro_actual_score(a: dict) -> int:
-    return int((a.get("reads") or 0) * 1 + (a.get("likes") or 0) * 3
-               + (a.get("comments") or 0) * 4 + (a.get("shares") or 0) * 5)
+@app.get("/api/retro/due")
+async def api_retro_due():
+    """全部发布记录 + 每条的快照排期 + 最新复盘摘要。"""
+    try:
+        rt = _retro()
+        rt.sync_from_schedule(SCHEDULE_FILE)
+        return {"records": rt.list_due()}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"复盘台账不可用：{e}")
 
 
-def _retro_expected_score(p: dict) -> int:
-    """判断档位 → 预期分数带：S≥3万阅读、A≥1万、B≥3000、C≥500（公众号口径，粗基准）。"""
-    level = p.get("level") or "B"
-    base = {"S": 30000, "A": 10000, "B": 3000, "C": 500}.get(level, 3000)
-    return base
+@app.post("/api/retro/publication")
+async def api_retro_add_publication(req: RetroManualRequest):
+    """手工补一条发布记录（没走发布页的、或历史文章）。"""
+    try:
+        return _retro().add_publication(req.title, req.platform, req.profile,
+                                        req.published_at, req.prediction_reads,
+                                        req.prediction_note)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"写入失败：{e}")
 
 
-def _retro_verdict(pred: dict, actual: dict) -> dict:
-    if not actual:
-        return {"status": "待回填", "text": "尚未录入 T+N 实际数据"}
-    score = _retro_actual_score(actual)
-    expected = _retro_expected_score(pred)
-    ratio = score / max(expected, 1)
-    if ratio >= 1.5:
-        return {"status": "超预期", "text": f"实际分 {score} ≈ 预期×{round(ratio, 1)}，明显超预期"}
-    if ratio >= 0.8:
-        return {"status": "命中", "text": f"实际分 {score} ≈ 预期×{round(ratio, 1)}，判断基本准确"}
-    return {"status": "不及预期", "text": f"实际分 {score} ≈ 预期×{round(ratio, 1)}，低于判断，需复盘标题/钩子/选题"}
+@app.post("/api/retro/publication/{pub_id}/prediction")
+async def api_retro_set_prediction(pub_id: str, req: RetroPredictRequest):
+    """补填或撤掉发布前判断。"""
+    try:
+        return _retro().set_prediction(pub_id, req.reads, req.note)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"写入失败：{e}")
 
 
-class RetroRecordRequest(BaseModel):
-    title: str = ""
-    platform: str = "公众号"
-    prediction: dict = {}   # {level: S/A/B/C, reads: 预计阅读, note}
+@app.post("/api/retro/publication/{pub_id}/snapshot")
+async def api_retro_snapshot(pub_id: str, req: RetroSnapshotIn):
+    """录入某 T+N 的真实数据。只追加，同一 T+N 再录就是一条新证据。"""
+    metrics = {"reads": req.reads, "likes": req.likes, "comments": req.comments,
+               "collects": req.collects, "shares": req.shares, "follows": req.follows}
+    try:
+        return _retro().capture_snapshot(pub_id, req.tn, metrics, req.note)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"录入失败：{e}")
 
 
-class RetroSnapshotRequest(BaseModel):
-    title: str = ""
-    platform: str = "公众号"
-    days: int = 7
-    actual: dict = {}       # {reads, likes, comments, shares}
-
-
-@app.post("/api/retro/record")
-async def api_retro_record(req: RetroRecordRequest):
-    """发布前登记判断：一条发布记录 + 预期档位。"""
-    title = (req.title or "").strip()
-    if not title:
-        raise HTTPException(400, "title 不能为空")
-    records = _read_retro()
-    if not any(r.get("title") == title and r.get("platform") == req.platform for r in records):
-        records.insert(0, {
-            "id": uuid.uuid4().hex[:12],
-            "title": title,
-            "platform": req.platform,
-            "prediction": {"level": req.prediction.get("level", "B"),
-                           "reads": int(req.prediction.get("reads") or 0),
-                           "note": (req.prediction.get("note") or "")[:200]},
-            "snapshots": [],
-            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        })
-        _write_retro(records)
-    return {"ok": True, "count": len(records)}
-
-
-@app.post("/api/retro/snapshot")
-async def api_retro_snapshot(req: RetroSnapshotRequest):
-    """T+N 录入实际指标（或从 analytics 回填），自动生成对照结论。"""
-    title = (req.title or "").strip()
-    if not title:
-        raise HTTPException(400, "title 不能为空")
-    records = _read_retro()
-    hit = next((r for r in records if r.get("title") == title and r.get("platform") == req.platform), None)
-    if hit is None:
-        hit = {"id": uuid.uuid4().hex[:12], "title": title, "platform": req.platform,
-               "prediction": {"level": "B", "reads": 0, "note": ""}, "snapshots": [],
-               "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-        records.insert(0, hit)
-    actual = {k: int(req.actual.get(k) or 0) for k in ("reads", "likes", "comments", "shares")}
-    hit["snapshots"].append({"days": int(req.days or 7), "actual": actual,
-                             "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-    hit["verdict"] = _retro_verdict(hit.get("prediction") or {}, actual)
-    _write_retro(records)
-    return {"ok": True, "verdict": hit["verdict"]}
-
-
-@app.get("/api/retro/records")
-async def api_retro_records():
-    """复盘列表：发布前判断 + 各 T+N 快照 + 对照结论。"""
-    records = _read_retro()
-    for r in records:
-        snapshots = r.get("snapshots") or []
-        if snapshots and "verdict" not in r:
-            r["verdict"] = _retro_verdict(r.get("prediction") or {}, snapshots[-1].get("actual") or {})
-    return {"records": records}
+@app.post("/api/retro/publication/{pub_id}/report")
+async def api_retro_generate(pub_id: str):
+    """生成复盘：有快照才能生成，录到 T+7 自动升定稿，同一快照集合不重复生成。"""
+    try:
+        return _retro().generate_report(pub_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"复盘生成失败：{e}")
 
 
 
