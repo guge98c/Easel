@@ -1,11 +1,10 @@
 """发布后数据复盘（T+N）：发布台账 → 阶段快照 → 基线对照 → 结论。
 
-设计来源：jianzhou-media-workbench 的 app/api/retro.py（见舟工作台）。
+机制来源：jianzhou-media-workbench 的 app/api/retro.py（见舟工作台）。
 搬过来的四条硬规矩：
 
 1. 快照只追加不覆盖。同一个 T+N 事后更正，也留成一条新证据，不改历史。
 2. 没做发布前预测就只记实绩（actual_only），不补造预测。
-   发布页的"我猜这篇能有多少阅读"是可选填，不填就走这条。
 3. 录到 T+7 才升 FINAL，之前都算 INTERIM 阶段复盘。
 4. 分档跟自己账号的基线比，不用绝对阈值：
      阅读量 / 同账号基线中位数
@@ -15,14 +14,17 @@
      <  0.8  低于账号基线
    基线样本不足 MIN_BASELINE_SAMPLES 时只报绝对值，不硬判。
 
-存储用 sqlite（outputs/_retro.db），和 easel_benchmark.db 一样。
-用 json 单文件做不了"追加 + 去重 + 版本"，每次全量重写会丢数据。
+存储：outputs/_retro.json 单文件台账，和 _schedule.json / _ideas.json 一个路子。
+纯 json，人可以直接打开看、可以 diff、可以进 git、能随 vault 同步。
+报告另落 outputs/retro/<日期>-<标题>.md，是给人读的快照，改它不会回写台账。
+不用数据库：数据量小，一个文件足够，也不给部署添依赖。
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
+import os
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta
@@ -38,79 +40,50 @@ MIN_BASELINE_SAMPLES = 5
 BUCKET_EDGES = ((2.0, "明显起量"), (1.2, "高于账号基线"),
                 (0.8, "接近账号基线"), (0.0, "低于账号基线"))
 
+_METRIC_KEYS = ("reads", "likes", "comments", "collects", "shares", "follows")
+
 _LOCK = threading.Lock()
-_DB_PATH: Path | None = None
+_FILE: Path | None = None
+_OUT_DIR: Path | None = None
 
 
 def configure(outputs_dir: Path) -> None:
-    """由 app.py 在启动时调用，指定库文件位置。"""
-    global _DB_PATH
-    _DB_PATH = Path(outputs_dir) / "_retro.db"
-    _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with _LOCK:
-        conn = _conn()
-        try:
-            conn.executescript(_SCHEMA)
-            conn.commit()
-        finally:
-            conn.close()
+    """由 app.py 在启动时调用，指定台账文件和报告目录。"""
+    global _FILE, _OUT_DIR
+    _OUT_DIR = Path(outputs_dir)
+    _OUT_DIR.mkdir(parents=True, exist_ok=True)
+    _FILE = _OUT_DIR / "_retro.json"
+    if not _FILE.exists():
+        _FILE.write_text(json.dumps({"version": 1, "publications": []},
+                                    ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS publications (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  platform TEXT NOT NULL DEFAULT '',
-  profile TEXT NOT NULL DEFAULT '',
-  published_at TEXT NOT NULL,
-  prediction_reads INTEGER,
-  prediction_note TEXT NOT NULL DEFAULT '',
-  source TEXT NOT NULL DEFAULT 'publish',
-  created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS snapshot_schedules (
-  id TEXT PRIMARY KEY,
-  publication_id TEXT NOT NULL,
-  tn TEXT NOT NULL,
-  due_at TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'PENDING',
-  captured_at TEXT,
-  UNIQUE(publication_id, tn)
-);
-CREATE TABLE IF NOT EXISTS publication_snapshots (
-  id TEXT PRIMARY KEY,
-  publication_id TEXT NOT NULL,
-  tn TEXT NOT NULL,
-  reads INTEGER NOT NULL DEFAULT 0,
-  likes INTEGER NOT NULL DEFAULT 0,
-  comments INTEGER NOT NULL DEFAULT 0,
-  collects INTEGER NOT NULL DEFAULT 0,
-  shares INTEGER NOT NULL DEFAULT 0,
-  follows INTEGER NOT NULL DEFAULT 0,
-  note TEXT NOT NULL DEFAULT '',
-  taken_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS retro_reports (
-  id TEXT PRIMARY KEY,
-  publication_id TEXT NOT NULL,
-  stage TEXT NOT NULL,
-  version_no INTEGER NOT NULL DEFAULT 1,
-  snapshot_hash TEXT NOT NULL,
-  conclusion_json TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  UNIQUE(publication_id, snapshot_hash)
-);
-CREATE INDEX IF NOT EXISTS idx_snap_pub ON publication_snapshots(publication_id);
-CREATE INDEX IF NOT EXISTS idx_sched_pub ON snapshot_schedules(publication_id);
-"""
+# --------------------------------------------------------------------------- #
+# 读写
+# --------------------------------------------------------------------------- #
 
-
-def _conn() -> sqlite3.Connection:
-    if _DB_PATH is None:
+def _load() -> dict:
+    if _FILE is None:
         raise RuntimeError("retro.configure() 未调用")
-    c = sqlite3.connect(str(_DB_PATH), timeout=10)
-    c.row_factory = sqlite3.Row
-    return c
+    if not _FILE.exists():
+        return {"version": 1, "publications": []}
+    try:
+        raw = json.loads(_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"version": 1, "publications": []}
+    if not isinstance(raw, dict) or not isinstance(raw.get("publications"), list):
+        # 旧格式（曾经是个空数组）直接换成新结构
+        return {"version": 1, "publications": []}
+    return raw
+
+
+def _save(data: dict) -> None:
+    """先写临时文件再替换，避免写一半断电把台账写坏。"""
+    if _FILE is None:
+        raise RuntimeError("retro.configure() 未调用")
+    tmp = _FILE.with_name(_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, _FILE)
 
 
 def _now() -> str:
@@ -118,9 +91,15 @@ def _now() -> str:
 
 
 def _nid(prefix: str) -> str:
-    # 必须用 uuid：早期版本用 id(object())，同一秒内连续调用会复用内存地址，
-    # 生成相同 id，导致 T+7 排期被 INSERT OR IGNORE 静默吞掉。
+    # 用 uuid：早期版本用 id(object())，同一秒内连续调用会复用内存地址
     return prefix + uuid.uuid4().hex[:12]
+
+
+def _find(data: dict, pub_id: str) -> dict | None:
+    for p in data["publications"]:
+        if p.get("id") == pub_id:
+            return p
+    return None
 
 
 def _compose_dt(date_s: str, time_s: str) -> str:
@@ -142,6 +121,12 @@ def _add_days(dt_s: str, days: int) -> str:
     return (base + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _make_schedules(pub_id: str, published_at: str) -> list[dict]:
+    return [{"id": _nid("SCH"), "tn": tn, "due_at": _add_days(published_at, days),
+             "status": "PENDING", "captured_at": None}
+            for tn, days in SCHEDULE_TNS]
+
+
 # --------------------------------------------------------------------------- #
 # 发布台账
 # --------------------------------------------------------------------------- #
@@ -160,45 +145,40 @@ def sync_from_schedule(schedule_file: Path) -> dict:
 
     scanned = added = 0
     with _LOCK:
-        conn = _conn()
-        try:
-            for it in raw:
-                if not isinstance(it, dict):
-                    continue
-                if (it.get("kind") or "content") != "content":
-                    continue
-                if (it.get("status") or "") != "published":
-                    continue
-                pid = str(it.get("id") or "").strip()
-                title = (it.get("title") or "").strip()
-                if not pid or not title or title == "未命名":
-                    continue
-                scanned += 1
-                exists = conn.execute(
-                    "SELECT 1 FROM publications WHERE id=?", (pid,)).fetchone()
-                if exists:
-                    continue
-                when = _compose_dt(it.get("date"), it.get("time"))
-                conn.execute(
-                    "INSERT INTO publications(id,title,platform,profile,published_at,"
-                    "prediction_reads,prediction_note,source,created_at)"
-                    " VALUES(?,?,?,?,?,NULL,'','publish',?)",
-                    (pid, title, str(it.get("platform") or ""),
-                     str(it.get("profile") or ""), when, _now()))
-                _ensure_schedules(conn, pid, when)
-                added += 1
-            conn.commit()
-        finally:
-            conn.close()
+        data = _load()
+        for it in raw:
+            if not isinstance(it, dict):
+                continue
+            if (it.get("kind") or "content") != "content":
+                continue
+            if (it.get("status") or "") != "published":
+                continue
+            pid = str(it.get("id") or "").strip()
+            title = (it.get("title") or "").strip()
+            if not pid or not title or title == "未命名":
+                continue
+            scanned += 1
+            if _find(data, pid):
+                continue
+            when = _compose_dt(it.get("date"), it.get("time"))
+            data["publications"].append({
+                "id": pid,
+                "title": title,
+                "platform": str(it.get("platform") or ""),
+                "profile": str(it.get("profile") or ""),
+                "published_at": when,
+                "prediction_reads": None,
+                "prediction_note": "",
+                "source": "publish",
+                "created_at": _now(),
+                "schedules": _make_schedules(pid, when),
+                "snapshots": [],
+                "reports": [],
+            })
+            added += 1
+        if added:
+            _save(data)
     return {"scanned": scanned, "added": added}
-
-
-def _ensure_schedules(conn: sqlite3.Connection, pub_id: str, published_at: str) -> None:
-    for tn, days in SCHEDULE_TNS:
-        due = _add_days(published_at, days)
-        conn.execute(
-            "INSERT OR IGNORE INTO snapshot_schedules(id,publication_id,tn,due_at,status)"
-            " VALUES(?,?,?,?,'PENDING')", (_nid("SCH"), pub_id, tn, due))
 
 
 def add_publication(title: str, platform: str = "", profile: str = "",
@@ -211,34 +191,35 @@ def add_publication(title: str, platform: str = "", profile: str = "",
     pid = _nid("PUB")
     when = published_at or _now()
     with _LOCK:
-        conn = _conn()
-        try:
-            conn.execute(
-                "INSERT INTO publications(id,title,platform,profile,published_at,"
-                "prediction_reads,prediction_note,source,created_at)"
-                " VALUES(?,?,?,?,?,?,?,'manual',?)",
-                (pid, title, platform or "", profile or "", when,
-                 prediction_reads, (prediction_note or "")[:300], _now()))
-            _ensure_schedules(conn, pid, when)
-            conn.commit()
-        finally:
-            conn.close()
+        data = _load()
+        data["publications"].append({
+            "id": pid,
+            "title": title,
+            "platform": platform or "",
+            "profile": profile or "",
+            "published_at": when,
+            "prediction_reads": prediction_reads,
+            "prediction_note": (prediction_note or "")[:300],
+            "source": "manual",
+            "created_at": _now(),
+            "schedules": _make_schedules(pid, when),
+            "snapshots": [],
+            "reports": [],
+        })
+        _save(data)
     return {"id": pid, "title": title, "published_at": when}
 
 
 def set_prediction(pub_id: str, reads: int | None, note: str = "") -> dict:
     """补填/修改发布前判断。reads=None 表示撤掉预测，回到只记实绩。"""
     with _LOCK:
-        conn = _conn()
-        try:
-            row = conn.execute("SELECT id FROM publications WHERE id=?", (pub_id,)).fetchone()
-            if not row:
-                raise ValueError("发布记录不存在")
-            conn.execute("UPDATE publications SET prediction_reads=?, prediction_note=? WHERE id=?",
-                         (reads, (note or "")[:300], pub_id))
-            conn.commit()
-        finally:
-            conn.close()
+        data = _load()
+        pub = _find(data, pub_id)
+        if not pub:
+            raise ValueError("发布记录不存在")
+        pub["prediction_reads"] = reads
+        pub["prediction_note"] = (note or "")[:300]
+        _save(data)
     return {"ok": True}
 
 
@@ -246,46 +227,26 @@ def set_prediction(pub_id: str, reads: int | None, note: str = "") -> dict:
 # 快照
 # --------------------------------------------------------------------------- #
 
-_METRIC_KEYS = ("reads", "likes", "comments", "collects", "shares", "follows")
-
-
 def capture_snapshot(pub_id: str, tn: str, metrics: dict, note: str = "") -> dict:
     """录入某 T+N 的真实数据。只追加，同一 T+N 再录就是一条新的校正证据。"""
     tn = (tn or "").strip()
     vals = {k: int(metrics.get(k) or 0) for k in _METRIC_KEYS}
     with _LOCK:
-        conn = _conn()
-        try:
-            pub = conn.execute("SELECT id FROM publications WHERE id=?", (pub_id,)).fetchone()
-            if not pub:
-                raise ValueError("发布记录不存在")
-            sched = conn.execute(
-                "SELECT id FROM snapshot_schedules WHERE publication_id=? AND tn=?",
-                (pub_id, tn)).fetchone()
-            if not sched:
-                raise ValueError(f"该发布记录没有 {tn} 计划，先确认标题和发布记录")
-            sid = _nid("SNAP")
-            conn.execute(
-                "INSERT INTO publication_snapshots(id,publication_id,tn,reads,likes,"
-                "comments,collects,shares,follows,note,taken_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (sid, pub_id, tn, vals["reads"], vals["likes"], vals["comments"],
-                 vals["collects"], vals["shares"], vals["follows"],
-                 (note or "")[:300], _now()))
-            conn.execute(
-                "UPDATE snapshot_schedules SET status='CAPTURED', captured_at=? WHERE id=?",
-                (_now(), sched["id"]))
-            conn.commit()
-        finally:
-            conn.close()
+        data = _load()
+        pub = _find(data, pub_id)
+        if not pub:
+            raise ValueError("发布记录不存在")
+        sched = next((s for s in pub.get("schedules", []) if s.get("tn") == tn), None)
+        if not sched:
+            raise ValueError(f"该发布记录没有 {tn} 计划，先确认标题和发布记录")
+        sid = _nid("SNAP")
+        pub.setdefault("snapshots", []).append({
+            "id": sid, "tn": tn, **vals,
+            "note": (note or "")[:300], "taken_at": _now()})
+        sched["status"] = "CAPTURED"
+        sched["captured_at"] = _now()
+        _save(data)
     return {"id": sid, "tn": tn, "note": "快照已追加；同一 T+N 再提交会作为校正证据保留"}
-
-
-def _list_snapshots(conn: sqlite3.Connection, pub_id: str) -> list[dict]:
-    rows = conn.execute(
-        "SELECT * FROM publication_snapshots WHERE publication_id=? ORDER BY taken_at, rowid",
-        (pub_id,)).fetchall()
-    return [dict(r) for r in rows]
 
 
 def _snapshot_hash(snaps: list[dict]) -> str:
@@ -294,21 +255,29 @@ def _snapshot_hash(snaps: list[dict]) -> str:
         json.dumps(key, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def _latest_final(snaps: list[dict]) -> dict | None:
+    """同一发布可能补录过多次 T+7，取最后一条当定稿数。"""
+    finals = [s for s in snaps if s.get("tn") == FINAL_TN]
+    return finals[-1] if finals else None
+
+
 # --------------------------------------------------------------------------- #
 # 基线
 # --------------------------------------------------------------------------- #
 
-def _baseline(conn: sqlite3.Connection, platform: str, profile: str,
-              exclude_id: str) -> dict:
+def _baseline(data: dict, platform: str, profile: str, exclude_id: str) -> dict:
     """同平台（有画像就同画像）已录 T+7 的阅读量中位数。样本不足返回实际样本数。"""
-    sql = ("SELECT s.reads FROM publication_snapshots s"
-           " JOIN publications p ON p.id=s.publication_id"
-           " WHERE s.tn=? AND p.platform=? AND s.publication_id<>?")
-    args: list = [FINAL_TN, platform or "", exclude_id]
-    if profile:
-        sql += " AND p.profile=?"
-        args.append(profile)
-    rows = [r["reads"] for r in conn.execute(sql, args).fetchall()]
+    rows = []
+    for p in data["publications"]:
+        if p.get("id") == exclude_id:
+            continue
+        if (p.get("platform") or "") != (platform or ""):
+            continue
+        if profile and (p.get("profile") or "") != profile:
+            continue
+        last = _latest_final(p.get("snapshots") or [])
+        if last:
+            rows.append(int(last.get("reads") or 0))
     rows.sort()
     n = len(rows)
     if n == 0:
@@ -326,109 +295,167 @@ def _bucket(reads: int, base: dict) -> tuple[str, float | None, str]:
     ratio = reads / base["median"] if base["median"] else 0.0
     for edge, label in BUCKET_EDGES:
         if ratio >= edge:
-            return (label, round(ratio, 2), f"账号基线中位 {int(base['median'])}，本篇是它的 {round(ratio, 2)} 倍")
+            return (label, round(ratio, 2),
+                    f"账号基线中位 {int(base['median'])}，本篇是它的 {round(ratio, 2)} 倍")
     return ("低于账号基线", 0.0, "")
 
 
 # --------------------------------------------------------------------------- #
-# 复盘报告
+# 报告（json 台账 + md 快照）
 # --------------------------------------------------------------------------- #
+
+def _write_report_md(pub: dict, conclusion: dict, snaps: list[dict]) -> str:
+    """结论另存一份 Markdown，人能直接看、能同步、能在 Obsidian 里翻。"""
+    if _OUT_DIR is None:
+        return ""
+    day = (pub.get("published_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", (pub.get("title") or "未命名")).strip("_")[:40]
+    folder = _OUT_DIR / "retro"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{day}-{safe or '未命名'}.md"
+
+    a = conclusion["actual"]
+    base = conclusion["baseline"]
+    lines = [
+        f"# {pub.get('title') or '未命名'}",
+        "",
+        f"- 平台：{pub.get('platform') or '未指定'}",
+        f"- 发布时间：{pub.get('published_at')}",
+        f"- 本次复盘：{conclusion['generated_at']}（第 {conclusion.get('version_no', 1)} 版 · "
+        f"{'定稿' if conclusion['stage'] == 'FINAL' else '阶段'}）",
+        f"- 最新时点：{conclusion['latest_tn']}",
+        "",
+        "## 真实数据",
+        "",
+    ]
+    for s in snaps:
+        lines.append(
+            f"- {s['tn']}（{s['taken_at']}）：阅读 {s['reads']}，赞 {s['likes']}，"
+            f"评论 {s['comments']}，收藏 {s['collects']}，转发 {s['shares']}，涨粉 {s['follows']}")
+    lines += ["", "## 结论", ""]
+    bucket_line = f"- 档位：{a['bucket']}"
+    if a.get("bucket_ratio") is not None:
+        bucket_line += f"（{a['bucket_ratio']} 倍）"
+    lines.append(bucket_line)
+    lines.append(f"- 依据：{a['bucket_reason'] or '基线样本不足，只报绝对值'}")
+    lines.append(f"- 互动率：{a['engagement_rate']}%（（赞+评+收藏+转发）/ 阅读）")
+    if conclusion.get("prediction"):
+        p = conclusion["prediction"]
+        lines.append(
+            f"- 发布前判断：猜 {p['reads']}，实际 {a['reads']}，"
+            f"是预测的 {p['deviation']} 倍（{p['verdict']}）")
+    else:
+        lines.append("- 发布前判断：没猜过，只记实绩")
+    lines += [
+        "",
+        "## 基线",
+        "",
+        f"- 同账号已定稿 {base['sample']} 条，阅读中位数 "
+        f"{base['median'] if base['median'] is not None else '无'}",
+        f"- 满 {MIN_BASELINE_SAMPLES} 条才出档位，不够时只报绝对值",
+        "",
+        "## 说明",
+        "",
+        conclusion["calibration"],
+        "",
+        "> 台账在 outputs/_retro.json，这份 md 是给人看的。",
+        "",
+    ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return str(path)
+
 
 def generate_report(pub_id: str) -> dict:
     """有快照才能生成。有 T+7 升 FINAL，否则 INTERIM。同一快照集合不重复生成。"""
     with _LOCK:
-        conn = _conn()
-        try:
-            pub_row = conn.execute("SELECT * FROM publications WHERE id=?", (pub_id,)).fetchone()
-            if not pub_row:
-                raise ValueError("发布记录不存在")
-            pub = dict(pub_row)
-            snaps = _list_snapshots(conn, pub_id)
-            if not snaps:
-                raise ValueError("至少录入一个真实快照后才能复盘")
+        data = _load()
+        pub = _find(data, pub_id)
+        if not pub:
+            raise ValueError("发布记录不存在")
+        snaps = pub.get("snapshots") or []
+        if not snaps:
+            raise ValueError("至少录入一个真实快照后才能复盘")
 
-            h = _snapshot_hash(snaps)
-            old = conn.execute(
-                "SELECT * FROM retro_reports WHERE publication_id=? AND snapshot_hash=?",
-                (pub_id, h)).fetchone()
-            if old:
-                return {"id": old["id"],
-                        "report": json.loads(old["conclusion_json"]),
-                        "stage": old["stage"], "version_no": old["version_no"],
+        h = _snapshot_hash(snaps)
+        for old in pub.get("reports") or []:
+            if old.get("snapshot_hash") == h:
+                return {"id": old.get("id"), "report": old.get("conclusion"),
+                        "stage": old.get("stage"), "version_no": old.get("version_no"),
                         "deduplicated": True,
                         "note": "当前快照集合已经复盘过，没有重复生成"}
 
-            tns = {s["tn"] for s in snaps}
-            stage = "FINAL" if FINAL_TN in tns else "INTERIM"
-            latest = snaps[-1]
-            reads = int(latest["reads"] or 0)
-            interactions = (int(latest["likes"] or 0) + int(latest["comments"] or 0)
-                            + int(latest["collects"] or 0) + int(latest["shares"] or 0))
-            engagement = round(interactions / reads * 100, 2) if reads else 0.0
+        tns = {s.get("tn") for s in snaps}
+        stage = "FINAL" if FINAL_TN in tns else "INTERIM"
+        latest = snaps[-1]
+        reads = int(latest.get("reads") or 0)
+        interactions = sum(int(latest.get(k) or 0)
+                           for k in ("likes", "comments", "collects", "shares"))
+        engagement = round(interactions / reads * 100, 2) if reads else 0.0
 
-            base = _baseline(conn, pub["platform"], pub["profile"], pub_id)
-            label, ratio, why = _bucket(reads, base)
+        base = _baseline(data, pub.get("platform") or "", pub.get("profile") or "", pub_id)
+        label, ratio, why = _bucket(reads, base)
 
-            pred = pub.get("prediction_reads")
-            if pred is not None and int(pred) > 0:
-                dev = round(reads / int(pred), 2)
-                pred_block = {
-                    "reads": int(pred),
-                    "note": pub.get("prediction_note") or "",
-                    "deviation": dev,
-                    "verdict": ("明显低估" if dev >= 2 else "略低估" if dev >= 1.2
-                                else "猜得准" if dev >= 0.8 else "高估了"),
-                    "text": f"发布前猜 {int(pred)}，实际 {reads}，是预测的 {dev} 倍",
-                }
-                mode = "prediction_calibration"
-            else:
-                pred_block = None
-                mode = "actual_only"
-
-            version_no = int((conn.execute(
-                "SELECT COALESCE(MAX(version_no),0) n FROM retro_reports WHERE publication_id=?",
-                (pub_id,)).fetchone()["n"]) or 0) + 1
-
-            conclusion = {
-                "mode": mode,
-                "stage": stage,
-                "title": pub["title"],
-                "platform": pub["platform"],
-                "published_at": pub["published_at"],
-                "latest_tn": latest["tn"],
-                "actual": {
-                    "reads": reads,
-                    "likes": int(latest["likes"] or 0),
-                    "comments": int(latest["comments"] or 0),
-                    "collects": int(latest["collects"] or 0),
-                    "shares": int(latest["shares"] or 0),
-                    "follows": int(latest["follows"] or 0),
-                    "engagement_rate": engagement,
-                    "bucket": label,
-                    "bucket_ratio": ratio,
-                    "bucket_reason": why,
-                },
-                "baseline": base,
-                "prediction": pred_block,
-                "calibration": (
-                    "有发布前判断，已对齐预测与实绩；相关性不等于因果，结论待人工判断"
-                    if pred_block else
-                    "仅实绩复盘：保留真实快照，不计入预测准确率"
-                ),
-                "evidence_snapshot_ids": [s["id"] for s in snaps],
-                "generated_at": _now(),
+        pred = pub.get("prediction_reads")
+        if pred is not None and int(pred) > 0:
+            dev = round(reads / int(pred), 2)
+            pred_block = {
+                "reads": int(pred),
+                "note": pub.get("prediction_note") or "",
+                "deviation": dev,
+                "verdict": ("明显低估" if dev >= 2 else "略低估" if dev >= 1.2
+                            else "猜得准" if dev >= 0.8 else "高估了"),
+                "text": f"发布前猜 {int(pred)}，实际 {reads}，是预测的 {dev} 倍",
             }
-            rid = _nid("RR")
-            conn.execute(
-                "INSERT INTO retro_reports(id,publication_id,stage,version_no,"
-                "snapshot_hash,conclusion_json,created_at) VALUES(?,?,?,?,?,?,?)",
-                (rid, pub_id, stage, version_no, h,
-                 json.dumps(conclusion, ensure_ascii=False), _now()))
-            conn.commit()
-        finally:
-            conn.close()
+            mode = "prediction_calibration"
+        else:
+            pred_block = None
+            mode = "actual_only"
+
+        version_no = len(pub.get("reports") or []) + 1
+        conclusion = {
+            "mode": mode,
+            "stage": stage,
+            "title": pub.get("title"),
+            "platform": pub.get("platform"),
+            "published_at": pub.get("published_at"),
+            "latest_tn": latest.get("tn"),
+            "actual": {
+                "reads": reads,
+                "likes": int(latest.get("likes") or 0),
+                "comments": int(latest.get("comments") or 0),
+                "collects": int(latest.get("collects") or 0),
+                "shares": int(latest.get("shares") or 0),
+                "follows": int(latest.get("follows") or 0),
+                "engagement_rate": engagement,
+                "bucket": label,
+                "bucket_ratio": ratio,
+                "bucket_reason": why,
+            },
+            "baseline": base,
+            "prediction": pred_block,
+            "calibration": (
+                "有发布前判断，已对齐预测与实绩；相关性不等于因果，结论待人工判断"
+                if pred_block else
+                "仅实绩复盘：保留真实快照，不计入预测准确率"
+            ),
+            "evidence_snapshot_ids": [s.get("id") for s in snaps],
+            "version_no": version_no,
+            "generated_at": _now(),
+        }
+        rid = _nid("RR")
+        pub.setdefault("reports", []).append({
+            "id": rid, "stage": stage, "version_no": version_no,
+            "snapshot_hash": h, "conclusion": conclusion, "created_at": _now()})
+        _save(data)
+
+    # md 写失败不拖垮主流程，台账已经存好了
+    try:
+        md_path = _write_report_md(pub, conclusion, snaps)
+    except Exception:
+        md_path = ""
     return {"id": rid, "report": conclusion, "stage": stage,
             "version_no": version_no, "deduplicated": False,
+            "report_md": md_path,
             "note": ("最终复盘已生成" if stage == "FINAL"
                      else "阶段复盘已存；录到 T+7 会自动升为定稿")}
 
@@ -439,20 +466,14 @@ def generate_report(pub_id: str) -> dict:
 
 def overview() -> dict:
     with _LOCK:
-        conn = _conn()
-        try:
-            pubs = conn.execute("SELECT COUNT(*) c FROM publications").fetchone()["c"]
-            snaps = conn.execute("SELECT COUNT(*) c FROM publication_snapshots").fetchone()["c"]
-            done = conn.execute(
-                "SELECT COUNT(DISTINCT publication_id) c FROM retro_reports").fetchone()["c"]
-            pending = conn.execute(
-                "SELECT COUNT(*) c FROM snapshot_schedules WHERE status='PENDING'").fetchone()["c"]
-            baseline_n = conn.execute(
-                "SELECT COUNT(DISTINCT publication_id) c FROM publication_snapshots WHERE tn=?",
-                (FINAL_TN,)).fetchone()["c"]
-        finally:
-            conn.close()
-    return {"publications": pubs, "snapshots": snaps,
+        data = _load()
+    pubs = data["publications"]
+    snaps = sum(len(p.get("snapshots") or []) for p in pubs)
+    done = sum(1 for p in pubs if p.get("reports"))
+    pending = sum(1 for p in pubs for s in (p.get("schedules") or [])
+                  if s.get("status") == "PENDING")
+    baseline_n = sum(1 for p in pubs if _latest_final(p.get("snapshots") or []))
+    return {"publications": len(pubs), "snapshots": snaps,
             "retros_completed": done, "snapshots_pending": pending,
             "baseline_sample": baseline_n,
             "baseline_ready": baseline_n >= MIN_BASELINE_SAMPLES}
@@ -461,31 +482,26 @@ def overview() -> dict:
 def list_due() -> list[dict]:
     """全部发布记录 + 各自排期 + 最新报告摘要。"""
     with _LOCK:
-        conn = _conn()
-        try:
-            pubs = [dict(r) for r in conn.execute(
-                "SELECT * FROM publications ORDER BY published_at DESC").fetchall()]
-            for p in pubs:
-                p["schedules"] = [dict(r) for r in conn.execute(
-                    "SELECT * FROM snapshot_schedules WHERE publication_id=? ORDER BY due_at",
-                    (p["id"],)).fetchall()]
-                p["snapshots"] = _list_snapshots(conn, p["id"])
-                rep = conn.execute(
-                    "SELECT id,stage,version_no,created_at,conclusion_json FROM retro_reports"
-                    " WHERE publication_id=? ORDER BY version_no DESC, created_at DESC LIMIT 1",
-                    (p["id"],)).fetchone()
-                p["latest_report"] = ({"id": rep["id"], "stage": rep["stage"],
-                                       "version_no": rep["version_no"],
-                                       "created_at": rep["created_at"],
-                                       "conclusion": json.loads(rep["conclusion_json"])}
-                                      if rep else None)
-        finally:
-            conn.close()
-    return pubs
+        data = _load()
+    out = []
+    for p in data["publications"]:
+        item = dict(p)
+        item["schedules"] = list(p.get("schedules") or [])
+        item["snapshots"] = list(p.get("snapshots") or [])
+        reports = p.get("reports") or []
+        last = max(reports, key=lambda r: (r.get("version_no") or 0)) if reports else None
+        item["latest_report"] = (
+            {"id": last.get("id"), "stage": last.get("stage"),
+             "version_no": last.get("version_no"),
+             "created_at": last.get("created_at"),
+             "conclusion": last.get("conclusion")} if last else None)
+        out.append(item)
+    out.sort(key=lambda x: x.get("published_at") or "", reverse=True)
+    return out
 
 
 def get_publication(pub_id: str) -> dict | None:
     for p in list_due():
-        if p["id"] == pub_id:
+        if p.get("id") == pub_id:
             return p
     return None

@@ -7147,8 +7147,9 @@ async def api_quality_check(req: QualityCheckRequest):
 
 # ══════════════════════════════════════════════════════════════════
 # 发布后数据复盘（T+N）
-# 台账 = outputs/_schedule.json 里已发布的条目，对账进 outputs/_retro.db
+# 台账 = outputs/_schedule.json 里已发布的条目，对账进 outputs/_retro.json（单文件 json）
 # 机制见 web/retro.py（快照只追加 / T+7 定稿 / 跟自己基线比 / 没预测就只记实绩）
+# 报告另落 outputs/retro/<日期>-标题.md，给人看；不用数据库
 # 旧的 S/A/B/C 档位已废弃，不再有绝对阈值
 # ══════════════════════════════════════════════════════════════════
 
