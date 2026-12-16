@@ -1282,12 +1282,12 @@ export function ingestMaterials(): Promise<{ ok: boolean; titles: number; snippe
   return request('/api/materials/ingest', { method: 'POST' });
 }
 
-// ⑥ Obsidian 素材库桥接（vault 目录：平台/账号/赛道，检索 + 避坑注入；IMA 方案已废弃）
+// ⑥ Obsidian 素材库桥接（vault 目录：平台/账号/赛道，全量读取 + 避坑注入；IMA 方案已废弃）
 export interface VaultMaterial {
   source: string;
   title: string;
   text: string;
-  score: number;
+  score?: number;  // 2026-12-16 起不再打分，保留可选仅为兼容旧数据
 }
 export interface VaultRetrieveResp {
   platform: string;

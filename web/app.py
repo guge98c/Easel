@@ -7270,7 +7270,7 @@ async def api_vault_tree():
         vr = _load_vault_retriever()
         return {"tree": vr.tree(VAULT_ROOT), "error": None}
     except Exception as e:
-        return {"tree": [], "error": f"检索模块不可用(缺依赖 lancedb/fastembed/jieba): {e}"}
+        return {"tree": [], "error": f"素材库模块不可用: {e}"}
 
 
 @app.get("/api/vault/file")
@@ -7279,7 +7279,7 @@ async def api_vault_file(platform: str, account: str, path: str):
     try:
         vr = _load_vault_retriever()
     except Exception as e:  # noqa: BLE001
-        return JSONResponse({"error": f"检索模块不可用(缺依赖 lancedb/fastembed/jieba): {e}"}, status_code=503)
+        return JSONResponse({"error": f"素材库模块不可用: {e}"}, status_code=503)
     try:
         base = vr._account_dir(platform, account, VAULT_ROOT).resolve()
         target = (base / path).resolve()

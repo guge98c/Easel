@@ -53,7 +53,7 @@ export default function PlatformPicker({
       setPreview({ count: (r.materials || []).length, pitfall: r.pitfall || '', items: r.materials || [] });
     } catch (e) {
       setPreview({ count: 0, pitfall: '', items: [] });
-      setErr('检索失败：' + (e instanceof Error ? e.message : String(e)));
+      setErr('读取失败：' + (e instanceof Error ? e.message : String(e)));
     } finally {
       setLoading(false);
     }
@@ -95,7 +95,7 @@ export default function PlatformPicker({
         <div style={{ fontSize: 13, color: 'var(--text-secondary, #555)', marginTop: 6 }}>
           为热点「<b>{topic}</b>」{step === 'platform'
             ? '选择发布平台，下一步选取对应账号素材库'
-            : '选择一个账号（Obsidian 里的账号文件夹），AI 将检索该账号素材 + 避坑红线'}
+            : '选择一个账号（Obsidian 里的账号文件夹），AI 将读取该账号全部素材 + 避坑红线'}
         </div>
 
         {step === 'platform' && (
@@ -134,7 +134,7 @@ export default function PlatformPicker({
                 background: 'var(--bg-elev, #f6f7f9)', border: '1px solid var(--border, #e5e7eb)',
                 borderRadius: 8, padding: '8px 10px',
               }}>
-                已从「{platform} / {account}」检索到 <b>{preview.count}</b> 条相关素材
+                已从「{platform} / {account}」读取到 <b>{preview.count}</b> 条素材
                 {preview.pitfall ? '，并已带入避坑红线 ✅' : '（该账号暂无避坑红线）'}，将注入写稿指令：
                 <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
                   {preview.items.slice(0, 3).map((m, i) => (
@@ -143,7 +143,7 @@ export default function PlatformPicker({
                 </ul>
                 {preview.items[0] && (
                   <div style={{ marginTop: 8 }}>
-                    <div style={{ fontSize: 11, color: 'var(--text-tertiary, #888)', marginBottom: 4 }}>↑ 命中素材预览（vault 切块后的检索单元）：</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-tertiary, #888)', marginBottom: 4 }}>↑ 素材预览（该账号全部素材）：</div>
                     <pre style={{ margin: 0, padding: '8px 10px', background: '#0f172a', color: '#e2e8f0', borderRadius: 8, fontSize: 11, lineHeight: 1.55, maxHeight: 200, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{preview.items[0].text.slice(0, 400)}</pre>
                   </div>
                 )}
