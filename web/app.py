@@ -1378,15 +1378,16 @@ async def api_status():
             "skills": get_skills(), "personas": list_personas()}
 
 
-# ===== Obsidian 素材库（vault）检索 API =====
+# ===== Obsidian 素材库（vault）读取 API =====
 # 目录结构： <VAULT_ROOT>/<平台文件夹(公众号→Gzh)>/<账号>/<赛道(可选)>/*.md
-# 检索模块 vault_retriever 依赖 lancedb/fastembed/jieba（已写进 requirements.txt 走 CI 持久化）。
-# 此处惰性导入，缺依赖时只让这两个接口降级，不影响整个 app 启动。
+# 2026-12-16 起改为「全量读取」：不再做向量 / BM25 检索。
+# 执行引擎是 OpenClaw（Agent），本身就能读挂载目录；这里的接口只是让前端一次拿全，
+# 不再承担「AI 能不能看到素材」的职责。依赖只有标准库，无需 lancedb/fastembed。
 VAULT_ROOT = os.environ.get("VAULT_ROOT", "/data/vault")
 
 
 def _load_vault_retriever():
-    """惰性导入检索模块：缺依赖时只让 vault 接口降级，不影响整个 app 启动。"""
+    """惰性导入读取模块：加载失败时只让 vault 接口降级，不影响整个 app 启动。"""
     sys.path.insert(0, os.path.dirname(__file__))
     import vault_retriever as vr  # noqa: E402
     return vr
@@ -1399,7 +1400,7 @@ async def api_vault_accounts(platform: str = "公众号"):
         vr = _load_vault_retriever()
     except Exception as e:  # noqa: BLE001
         return JSONResponse(status_code=200, content={"platform": platform, "accounts": [],
-                                                      "error": f"检索模块不可用(缺依赖 lancedb/fastembed/jieba): {e}"})
+                                                      "error": f"素材库模块不可用: {e}"})
     try:
         accounts = vr.list_accounts(platform, VAULT_ROOT)
     except Exception as e:  # noqa: BLE001
@@ -1410,20 +1411,21 @@ async def api_vault_accounts(platform: str = "公众号"):
 class VaultRetrieveReq(BaseModel):
     platform: str = "公众号"
     account: str
-    query: str
+    query: str = ""          # 已不参与筛选，保留只为兼容旧前端
     track: str = ""
-    top_k: int = 8
+    top_k: int = 60          # 现在是「最多读几条素材」的上限，不是检索召回数
     include_c_level: bool = False  # 是否额外加载 C级避坑清单（默认不加载，按需传 True）
 
 
 @app.post("/api/vault/retrieve")
 async def api_vault_retrieve(req: VaultRetrieveReq):
-    """检索某账号素材库 + 避坑红线，返回素材与可直接注入写稿的上下文。
+    """读取某账号的全部素材 + 避坑红线，返回可直接注入写稿的上下文。
+    按文件修改时间取最新的 top_k 条；超出时上下文里会标注「只加载了一部分」。
     默认只加载 避坑红线.md；include_c_level=True 时额外加载 C级避坑清单.md。"""
     try:
         vr = _load_vault_retriever()
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=f"检索模块不可用(缺依赖 lancedb/fastembed/jieba): {e}")
+        raise HTTPException(status_code=503, detail=f"素材库模块不可用: {e}")
     track = req.track or None
     try:
         bundle = vr.retrieve_bundle(req.platform, req.account, req.query, top_k=req.top_k,
@@ -1433,7 +1435,8 @@ async def api_vault_retrieve(req: VaultRetrieveReq):
         raise HTTPException(status_code=400, detail=str(e))
     return {"platform": req.platform, "account": req.account, "track": track,
             "query": req.query, "materials": bundle["materials"],
-            "pitfall": bundle["pitfall"], "context": bundle["context"]}
+            "pitfall": bundle["pitfall"], "context": bundle["context"],
+            "total": bundle.get("total")}
 
 
 @app.get("/api/settings/bootstrap")
