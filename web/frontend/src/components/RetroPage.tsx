@@ -184,6 +184,7 @@ export default function RetroPage() {
         </div>
       </div>
 
+      <div style={{ maxWidth: 1100, margin: '0 auto' }}>
       {ov && (
         <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13, margin: '4px 0 14px' }}>
           <span>台账 <b>{ov.publications}</b> 条</span>
@@ -308,6 +309,7 @@ export default function RetroPage() {
           </div>
         );
       })}
+      </div>
 
       {toast && <div className="toast ok"><span className="toast-icon">✓</span>{toast}</div>}
     </div>
