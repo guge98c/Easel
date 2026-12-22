@@ -6671,6 +6671,7 @@ async def api_wechat_breakdown(req: WechatBreakdownReq):
     if reason:
         raise HTTPException(502, reason)
 
+    result = breakdown.strip_preamble(result)
     picks = breakdown.parse_picks(result)
     cards = breakdown.parse_cards(result, item)
     saved = breakdown.write_report(OUTPUTS_DIR, item, result, cards)
@@ -6726,6 +6727,7 @@ async def _wechat_batch_run(limit: int, force: bool, job: dict) -> None:
                 entry.update(ok=False, error=reason, title=item.get("title"))
                 job["items"].append(entry)
                 continue
+            result = breakdown.strip_preamble(result)
             picks = breakdown.parse_picks(result)
             cards = breakdown.parse_cards(result, item)
             saved = breakdown.write_report(OUTPUTS_DIR, item, result, cards)

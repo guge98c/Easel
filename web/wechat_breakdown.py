@@ -24,6 +24,23 @@ PICK_POINT_MAX = 120
 RECORDS_FILE = "_wechat_records.json"
 
 PICK_BLOCK = re.compile(r"={3,}\s*选题清单\s*START\s*={3,}(.*?)={3,}\s*选题清单\s*END\s*={3,}", re.S)
+CARD_BLOCK = re.compile(r"={3,}\s*素材卡\s*START\s*={3,}(.*?)={3,}\s*素材卡\s*END\s*={3,}", re.S)
+_POINT_ONE = re.compile(r"(?:^|\n)\s*\*{0,2}\s*1\s*[.、)．]\s*\**")
+
+
+def strip_preamble(text: str) -> str:
+    """削掉模型开头的客套与自述（「收到」「以下是拆解」等），从第 1 点开始。
+
+    实测模型常在正文前加一句「收到，直接输出拆解结果（此前输出被截断…）」，
+    这句会原样进报告和前端，必须削掉；但开头就是「1.」时不动。
+    """
+    text = (text or "").strip()
+    if not text:
+        return ""
+    match = _POINT_ONE.search(text)
+    if match and match.start() > 0 and len(text[:match.start()]) < 200:
+        return text[match.start():].strip()
+    return text
 
 
 # ── 情报卡与提示词 ─────────────────────────────────────────────────
@@ -85,7 +102,13 @@ def build_prompt(item: dict) -> str:
 1. 选题一标题｜一句话要点
 2. 选题二标题｜一句话要点
 3. 选题三标题｜一句话要点
-=====选题清单END====="""
+=====选题清单END=====
+
+再输出两行素材卡，给素材库人工收货用：只给方法层，一行一条，用｜分隔，不要展开分析、不要摘原文句子。
+=====素材卡START=====
+开头句式｜一条可直接改写套用的开头写法（写成“你以为X，其实Y”这种带变量的句式，不要点评这条为什么好）
+结构骨架｜一条可复用骨架，用① ② ③ 写清每段干什么
+=====素材卡END====="""
 
 
 # ── 结果解析 ───────────────────────────────────────────────────────
@@ -160,25 +183,46 @@ def parse_skeleton(result: str) -> str:
 
 
 def parse_cards(result: str, item: dict) -> dict:
-    """素材卡候选：只出 openers / templates 两类，不碰 ammo。"""
+    """素材卡候选：只出 openers / templates 两类，不碰 ammo。
+
+    优先读模型给的「素材卡」区块（已经是可直接套用的句式/骨架）；
+    模型没给区块时回退到第 2 点（钩子）与第 5 点（模板），只是退而求其次。
+    """
     sections = split_sections(result)
     skeleton = parse_skeleton(result)
     cards: dict[str, list[dict]] = {"openers": [], "templates": []}
     source = f"拆解：{item.get('title') or '未命名'}（{item.get('account') or '未知账号'}）"
 
-    hook = re.sub(r"\s+", " ", sections.get(2, "")).strip()
-    if hook:
-        cards["openers"].append({"content": hook[:220], "来源": source, "验证": "候选，未验证"})
-    if skeleton:
-        cards["templates"].append({"content": skeleton, "来源": source, "验证": "候选，未验证"})
+    block = CARD_BLOCK.search(result or "")
+    if block:
+        for line in block.group(1).splitlines():
+            line = line.strip().lstrip("-*· ").strip()
+            if not line:
+                continue
+            kind, _, content = line.partition("｜")
+            content = content.strip()
+            if not content or not _:
+                continue
+            card = {"content": content[:400], "来源": source, "验证": "D（候选，未验证）"}
+            if kind.strip().startswith(("开头", "开场")):
+                cards["openers"].append(card)
+            elif kind.strip().startswith(("结构", "骨架", "模板")):
+                cards["templates"].append(card)
+
+    if not cards["openers"]:
+        hook = re.sub(r"\s+", " ", sections.get(2, "")).strip()
+        if hook:
+            cards["openers"].append({"content": hook[:400], "来源": source, "验证": "D（候选，未验证）"})
+    if not cards["templates"] and skeleton:
+        cards["templates"].append({"content": skeleton, "来源": source, "验证": "D（候选，未验证）"})
     return cards
 
 
 # ── 落盘 ───────────────────────────────────────────────────────────
 
 def safe_name(text: str, limit: int = 12) -> str:
-    """文件名清洗：去掉路径与非法字符，保留可读前若干字。"""
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]', "", (text or "").strip())
+    """文件名清洗：去掉路径、半角与全角非法字符（全角问号/冒号同步到 Windows 会出问题）。"""
+    cleaned = re.sub(r'[\\/:*?"<>|？：；“”‘’／＼｜]+', "", (text or "").strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".")
     return (cleaned or "未命名")[:limit]
 
@@ -198,15 +242,28 @@ def write_report(outputs_dir: str | Path, item: dict, result: str,
     title = safe_name(item.get("title") or "未命名", 20)
     path = folder / f"{account}_{title}.md"
 
-    head = [
-        f"# 拆解报告：{item.get('title') or '未命名'}",
-        "",
-        f"- 账号：{item.get('account') or '未知'}",
-        f"- 发布时间：{item.get('publish_time') or '未知'}",
-        f"- 阅读量：{item.get('reads') or 0}",
-        f"- 倍数：{item.get('mult') or '未标注'}",
-        f"- 爆因：{item.get('viral') or '未标注'}",
-        f"- 来源行：第 {item.get('row') or '?'} 行",
+    head = [f"# 拆解报告：{item.get('title') or '未命名'}", ""]
+    head.append(f"- 账号：{item.get('account') or '未知'}")
+    if item.get("publish_time"):
+        head.append(f"- 发布时间：{item['publish_time']}")
+    if item.get("reads"):
+        head.append(f"- 阅读量：{item['reads']}")
+    if item.get("likes"):
+        head.append(f"- 点赞量：{item['likes']}")
+    if item.get("interact"):
+        head.append(f"- 互动率：{item['interact']}")
+    if item.get("fav"):
+        head.append(f"- 收藏率：{item['fav']}")
+    if item.get("mult"):
+        avg = f"（账号篇均{item['avg']}）" if item.get("avg") else ""
+        head.append(f"- 倍数：{item['mult']}{avg}")
+    if item.get("viral"):
+        head.append(f"- 爆因：{item['viral']}")
+    if item.get("row"):
+        head.append(f"- 来源行：第 {item['row']} 行（{item.get('status') or '待拆'}）")
+    else:
+        head.append("- 数据来源：手动贴入正文，无阅读/倍数数据（火因判断只能靠文本，别当数据结论）")
+    head += [
         f"- 拆解时间：{when.strftime('%Y-%m-%d %H:%M')}",
         "",
         "---",
