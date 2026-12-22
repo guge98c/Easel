@@ -12,6 +12,7 @@ import CalendarPage from './components/CalendarPage';
 import IdeasPage from './components/IdeasPage';
 import PublishPage from './components/PublishingPage';
 import BreakdownPage from './components/BreakdownPage';
+import WechatBreakdownPage from './components/WechatBreakdownPage';
 import MaterialsPage from './components/MaterialsPage';
 import RetroPage from './components/RetroPage';
 import SubNav from './components/SubNav';
@@ -809,6 +810,8 @@ export default function App() {
         return <PublishPage persona={selectedPersona} />;
       case 'breakdown':
         return <BreakdownPage persona={selectedPersona} />;
+      case 'wechattj':
+        return <WechatBreakdownPage persona={selectedPersona} />;
       case 'skills':
         return <SkillPage persona={selectedPersona} />;
       case 'outputs':
@@ -867,7 +870,7 @@ export default function App() {
       />
       <main className="main-content">
         {sessionSaveError && <div className="notice-error" role="alert">会话未能写入浏览器存储，内容仍保留在当前页面。请检查存储空间或权限。<button className="btn btn-sm" onClick={() => setSessionSaveError(false)}>关闭提示</button></div>}
-        {(['trends', 'ideas', 'calendar', 'publish', 'breakdown', 'materials', 'retro'] as Page[]).includes(currentPage) && (
+        {(['trends', 'ideas', 'calendar', 'publish', 'breakdown', 'wechattj', 'materials', 'retro'] as Page[]).includes(currentPage) && (
           <SubNav current={currentPage} onNavigate={setCurrentPage} />
         )}
         <div className="page-host">

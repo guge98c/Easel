@@ -13,6 +13,7 @@ const TOOLS: { page: Page; Icon: ComponentType<{ size?: number }>; label: string
   { page: 'calendar', Icon: IconCalendar, label: '内容日历' },
   { page: 'publish', Icon: IconPublish, label: '发布中心' },
   { page: 'breakdown', Icon: IconSkills, label: '爆款拆解' },
+  { page: 'wechattj', Icon: IconLayers, label: '拆解工位' },
   { page: 'materials', Icon: IconLayers, label: '素材库' },
   { page: 'retro', Icon: IconChart, label: '数据复盘' },
 ];

@@ -9,7 +9,7 @@ import {
 import { IconGear } from './settingsIcons';
 import ThemeToggle from './ThemeToggle';
 
-export type Page = 'dashboard' | 'chat' | 'trends' | 'ideas' | 'calendar' | 'publish' | 'breakdown' | 'materials' | 'retro' | 'skills' | 'outputs' | 'accounts' | 'profile';
+export type Page = 'dashboard' | 'chat' | 'trends' | 'ideas' | 'calendar' | 'publish' | 'breakdown' | 'wechattj' | 'materials' | 'retro' | 'skills' | 'outputs' | 'accounts' | 'profile';
 
 interface SidebarProps {
   currentPage: Page;
