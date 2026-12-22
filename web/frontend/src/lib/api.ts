@@ -1148,68 +1148,59 @@ export function fetchAvailableModels(
 }
 
 export { request };
-// ── Aizc 爆款库（纯追加）──
-export interface AizcPickItem {
-  sn: string; title: string; account: string; publishTime: string;
-  reads: string; likes: string; url: string;
-  interactionRate: string; collectRate: string; reason: string;
-  articleGrade: string; accountGrade: string; subTrack: string;
-  status: string; hasBody: boolean;
+
+// ── 公众号拆解线（待拆表取料 / 拆解 / 批量进度）──
+export interface WechatPendingBrief {
+  row: number; title: string; account: string; publish_time: string;
+  reads: number; likes: number; interact: string; fav: string;
+  viral: string; mult: string; avg: string; track: string; status: string;
+}
+export interface WechatPendingListing {
+  ok: boolean; error: string; table: string; total: number;
+  eligible: WechatPendingBrief[];
+  skipped: { row: number; title: string; why: string }[];
+  missing_columns: string[];
+  data_dir?: string;
+}
+export interface WechatPickItem { title: string; point: string }
+export interface WechatCard { content: string; 来源: string; 验证: string }
+export interface WechatBreakdownResult {
+  ok: boolean;
+  item: { row: number | null; title: string; account: string; publish_time: string;
+          reads: number; likes: number; mult: string; viral: string };
+  report: string;
+  result: string;
+  picks: WechatPickItem[];
+  cards: { openers: WechatCard[]; templates: WechatCard[] };
+  skeleton: string;
+  record: Record<string, unknown>;
+  session: string;
 }
 
-export interface AizcPickList {
-  items: AizcPickItem[]; count: number; error?: string | null; updated: number;
+export function fetchWechatPending(): Promise<WechatPendingListing> {
+  return request('/api/wechat/pending');
 }
 
-export function fetchAizcPick(): Promise<AizcPickList> {
-  return request('/api/aizc/pick');
-}
-
-export function fetchAizcArticle(sn: string): Promise<{ item: AizcPickItem & { body: string } }> {
-  return request(`/api/aizc/article?sn=${encodeURIComponent(sn)}`);
-}
-
-export function markAizc(sn: string, status: string, reason = ''): Promise<{ ok: boolean }> {
-  return request('/api/aizc/mark', {
+export function runWechatBreakdown(payload: {
+  row?: number | null; title?: string; account?: string; body?: string; force?: boolean;
+}): Promise<WechatBreakdownResult> {
+  return request('/api/wechat/breakdown', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sn, status, reason }),
+    body: JSON.stringify(payload),
   });
 }
 
-// 自动拆解（2026-10-28 追加）：后台轮询待拆→串行拆解→报告落库+选题入库+自动标记已拆
-export interface AizcAutoStatus {
-  running: boolean;
-  current: { sn?: string; title?: string } | null;
-  lastScan: number;
-  counts: Record<string, number>;
-  sleeping: boolean;
+export function fetchWechatBreakdownStatus(): Promise<{
+  job: { running: boolean; started: string; finished: string; total: number; done: number;
+         current: number | null; items: Record<string, unknown>[] } | null;
+  records: Record<string, unknown>[];
+  records_total: number;
+}> {
+  return request('/api/wechat/breakdown/status');
 }
 
-export function triggerAizcAuto(): Promise<{ ok: boolean; message: string }> {
-  return request('/api/aizc/auto', { method: 'POST' });
-}
-
-export function fetchAizcAutoStatus(): Promise<AizcAutoStatus> {
-  return request('/api/aizc/auto/status');
-}
-
-// ── 2026-10-29 追加：A/B/C 挂载 + 稿件体检 + 对标监控 + T+N 复盘 ──
-
-// ① 避坑红线（C级避坑清单） + 腰部留存（A/B级留存）
-export interface PitfallResponse { found: boolean; text: string; items: string[]; }
-export function fetchAizcPitfall(): Promise<PitfallResponse> {
-  return request('/api/aizc/pitfall');
-}
-
-export interface RetentionItem {
-  公众号: string; 作者: string; 时间: string; 标题: string;
-  阅读数: string; 在看数: string; 点赞数: string; 转发数: string;
-  评论数: string; 收藏数: string;
-}
-export function fetchAizcRetention(): Promise<{ a: RetentionItem[]; b: RetentionItem[] }> {
-  return request('/api/aizc/retention');
-}
+// ── 稿件体检 + 对标监控 + T+N 复盘 ──
 
 // ② 稿件体检（确定性 4 项：句长/泛化开头/口头禅/来源连续重复）
 export interface QualityCheck {

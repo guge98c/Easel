@@ -1,90 +1,258 @@
-import { useState } from 'react';
-import { runAgent, createIdea } from '../lib/api';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  createIdea,
+  fetchWechatPending,
+  runWechatBreakdown,
+  type WechatPendingListing,
+  type WechatBreakdownResult,
+} from '../lib/api';
 import { renderMarkdown } from '../lib/sanitize';
-import { IconFire, IconIdea, IconSkills } from './icons';
+import { IconFire, IconIdea, IconSkills, IconLayers } from './icons';
 
 interface BreakdownPageProps {
   persona: string;
 }
 
+type Mode = 'table' | 'paste';
+
 /**
- * 爆款拆解（原版页面）：贴一条对标/爆款内容，AI 拆出钩子、结构、火的原因，
- * 给出可复制模板和选题，可一键存进选题库。
+ * 爆款拆解：两种原料二选一 ——「从待拆表取一篇」或「自己贴正文」。
  *
- * 2026-12-16 恢复：这里的 Aizc 爆款库侧栏（AizcRail）随 Aizc 管道一并下线，
- * 拆解原料改由 wechat 侧采集后手工粘贴，页面本身保持纯文本输入。
+ * 走的是 /api/wechat/breakdown：服务端拼情报卡、调模型、把报告写进 outputs\拆解\日期\，
+ * 同时抽选题、出素材卡候选。前端只负责选料、看结果、把选中的选题存进选题库。
+ * 规矩在服务端：发文满 7 天 / 同题取阅读最高 / 已拆跳过；被挡下时按钮会给出原因。
  */
 export default function BreakdownPage({ persona }: BreakdownPageProps) {
-  const [input, setInput] = useState('');
-  const [result, setResult] = useState('');
+  const [mode, setMode] = useState<Mode>('table');
+  const [listing, setListing] = useState<WechatPendingListing | null>(null);
+  const [listingLoading, setListingLoading] = useState(false);
+  const [selected, setSelected] = useState<number | null>(null);
+  const [showSkipped, setShowSkipped] = useState(false);
+
+  const [title, setTitle] = useState('');
+  const [account, setAccount] = useState('');
+  const [body, setBody] = useState('');
+
+  const [result, setResult] = useState<WechatBreakdownResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
   const [toast, setToast] = useState('');
 
-  const run = async () => {
-    if (!input.trim()) return;
-    setLoading(true); setResult('');
-    const prompt =
-      `你是爆款内容拆解专家。拆解下面这条内容，用中文分点输出：\n` +
-      `1. **一句话概括**\n` +
-      `2. **钩子拆解**：开头为什么抓人\n` +
-      `3. **结构套路**：分段/节奏/信息编排\n` +
-      `4. **为什么会火**：情绪/共鸣/实用/争议点\n` +
-      `5. **可复制模板**：把套路抽象成我能直接套用的结构框架\n` +
-      `6. **借这个套路${persona ? `、结合我的画像「${persona}」` : ''}可做的 3 个选题**\n\n` +
-      `待拆解内容：\n${input}`;
+  const loadListing = useCallback(async () => {
+    setListingLoading(true);
     try {
-      const res = await runAgent(prompt, persona);
-      setResult(res.response);
+      const data = await fetchWechatPending();
+      setListing(data);
+      setSelected(data.eligible?.[0]?.row ?? null);
     } catch (e) {
-      setResult(e instanceof Error ? e.message : '拆解失败，请重试');
+      setError(e instanceof Error ? e.message : '读取待拆表失败');
+    } finally { setListingLoading(false); }
+  }, []);
+
+  useEffect(() => { if (mode === 'table') void loadListing(); }, [mode, loadListing]);
+
+  const run = async () => {
+    setLoading(true); setResult(null); setError('');
+    try {
+      const payload = mode === 'table'
+        ? { row: selected ?? undefined, force: false }
+        : { body: body.trim(), title: title.trim(), account: account.trim(), force: true };
+      const res = await runWechatBreakdown(payload);
+      setResult(res);
+      if (mode === 'table') void loadListing();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '拆解失败，请重试');
     } finally { setLoading(false); }
   };
 
-  const saveToIdeas = async () => {
-    if (!result) return;
-    const firstLine = input.trim().split('\n')[0].slice(0, 24);
+  const saveOne = async (pickTitle: string, point: string) => {
     try {
       await createIdea({
-        title: `拆解模板：${firstLine}`,
-        note: result,
+        title: pickTitle.slice(0, 60),
+        note: `${point}\n\n来源：${result?.report || '拆解'}\n${persona ? `画像：${persona}` : ''}`.trim(),
         source: '爆款拆解',
         status: 'pending',
       });
       setToast('已存入选题库');
     } catch (e) {
       setToast(e instanceof Error ? e.message : '存入失败');
-    } finally {
-      setTimeout(() => setToast(''), 2200);
-    }
+    } finally { setTimeout(() => setToast(''), 2200); }
   };
+
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setToast('已复制');
+    } catch { setToast('复制失败，请手动选中'); }
+    setTimeout(() => setToast(''), 1800);
+  };
+
+  const canRun = mode === 'table' ? selected !== null : body.trim().length > 30;
+  const eligible = listing?.eligible || [];
 
   return (
     <div className="page-scroll breakdown-page">
       <div className="page-head">
         <div>
           <h1 className="page-title"><IconFire size={21} /> 爆款拆解</h1>
-          <p className="page-subtitle">贴一条对标/爆款内容，AI 拆出钩子、结构、火的原因，并给你可复制的模板与选题。</p>
+          <p className="page-subtitle">取一篇要拆的，或自己贴正文；拆完报告自动落盘，选题和素材卡一起给你。</p>
         </div>
       </div>
 
       <div className="breakdown-body">
-        <textarea className="field" style={{ minHeight: 160 }} value={input}
-          placeholder="把对标账号的爆款文案粘贴进来…"
-          onChange={(e) => setInput(e.target.value)} />
-        <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
-          <button className="btn btn-primary" disabled={loading || !input.trim()} onClick={run}>
-            <IconSkills size={15} /> {loading ? '拆解中…' : '开始拆解'}
+        <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+          <button className={`btn ${mode === 'table' ? 'btn-primary' : ''}`} onClick={() => setMode('table')}>
+            <IconLayers size={14} /> 从待拆表取
           </button>
-          {result && <button className="btn" onClick={saveToIdeas}><IconIdea size={14} /> 存入选题库</button>}
-          {result && <button className="btn btn-ghost" onClick={() => { setResult(''); setInput(''); }}>清空</button>}
+          <button className={`btn ${mode === 'paste' ? 'btn-primary' : ''}`} onClick={() => setMode('paste')}>
+            <IconSkills size={14} /> 贴正文
+          </button>
         </div>
 
-        {loading && <div className="loading" style={{ padding: 40 }}><div className="spinner" />AI 正在拆解…</div>}
-        {result && !loading && (
-          <div className="panel" style={{ marginTop: 18 }}>
-            <div className="panel-title"><IconFire size={14} /> 拆解结果</div>
-            <div className="skill-body-md" dangerouslySetInnerHTML={{ __html: renderMarkdown(result) }} />
+        {mode === 'table' && (
+          <div className="panel">
+            <div className="panel-title">
+              <IconLayers size={14} /> 待拆表 {listing ? `· 共 ${listing.total} 行，可拆 ${eligible.length} 篇` : ''}
+              <button className="btn btn-ghost" style={{ marginLeft: 'auto', padding: '2px 8px' }}
+                disabled={listingLoading} onClick={() => void loadListing()}>
+                {listingLoading ? '…' : '刷新'}
+              </button>
+            </div>
+
+            {listing && !listing.ok && (
+              <div className="hint hint-warn" style={{ marginTop: 8 }}>
+                {listing.error}
+                {listing.missing_columns?.length > 0 && (
+                  <div style={{ marginTop: 4, opacity: 0.8 }}>缺列：{listing.missing_columns.join('、')}</div>
+                )}
+              </div>
+            )}
+
+            {eligible.length === 0 && listing?.ok && (
+              <div className="hint" style={{ marginTop: 8 }}>
+                没有符合规矩的待拆篇（发文满 7 天、同题只取阅读最高、已拆跳过）。可以改贴正文。
+              </div>
+            )}
+
+            {eligible.length > 0 && (
+              <div style={{ marginTop: 8, maxHeight: 300, overflow: 'auto' }}>
+                {eligible.slice(0, 30).map((it) => (
+                  <label key={it.row}
+                    style={{
+                      display: 'flex', gap: 10, alignItems: 'flex-start', padding: '8px 6px',
+                      borderBottom: '1px solid rgba(0,0,0,0.06)', cursor: 'pointer',
+                      background: selected === it.row ? 'rgba(0,0,0,0.03)' : 'transparent',
+                    }}>
+                    <input type="radio" name="pick-row" checked={selected === it.row}
+                      onChange={() => setSelected(it.row)} style={{ marginTop: 3 }} />
+                    <span style={{ flex: 1 }}>
+                      <span style={{ display: 'block' }}>{it.title}</span>
+                      <span style={{ display: 'block', fontSize: 12, opacity: 0.65, marginTop: 2 }}>
+                        {it.account} · 阅读 {it.reads} · 倍数 {it.mult || '—'}
+                        {it.viral ? ` · ${it.viral}` : ''} · 行 {it.row}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+
+            {(listing?.skipped?.length || 0) > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <button className="btn btn-ghost" style={{ padding: '2px 8px' }}
+                  onClick={() => setShowSkipped((v) => !v)}>
+                  {showSkipped ? '收起跳过原因' : `看被跳过的 ${listing?.skipped.length} 条`}
+                </button>
+                {showSkipped && (
+                  <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12, opacity: 0.75 }}>
+                    {listing?.skipped.map((s) => (
+                      <li key={s.row}>行 {s.row} · {s.title || '（无标题）'} —— {s.why}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </div>
+        )}
+
+        {mode === 'paste' && (
+          <div className="panel">
+            <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+              <input className="field" placeholder="标题（可空）" value={title}
+                onChange={(e) => setTitle(e.target.value)} />
+              <input className="field" placeholder="账号（可空）" value={account}
+                onChange={(e) => setAccount(e.target.value)} />
+            </div>
+            <textarea className="field" style={{ minHeight: 180 }} value={body}
+              placeholder="把对标账号的爆款正文整篇粘进来（情报卡会缺阅读/倍数，拆解会提示依据不足）…"
+              onChange={(e) => setBody(e.target.value)} />
+          </div>
+        )}
+
+        <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
+          <button className="btn btn-primary" disabled={loading || !canRun} onClick={() => void run()}>
+            <IconSkills size={15} /> {loading ? '拆解中…（约 1-3 分钟）' : '开始拆解'}
+          </button>
+          {result && (
+            <button className="btn btn-ghost" onClick={() => { setResult(null); setBody(''); setTitle(''); setAccount(''); }}>
+              清空
+            </button>
+          )}
+        </div>
+
+        {error && <div className="hint hint-warn" style={{ marginTop: 12 }}>{error}</div>}
+
+        {loading && (
+          <div className="loading" style={{ padding: 40 }}>
+            <div className="spinner" />AI 正在拆解并写入报告…
+          </div>
+        )}
+
+        {result && !loading && (
+          <>
+            <div className="panel" style={{ marginTop: 18 }}>
+              <div className="panel-title"><IconFire size={14} /> 拆解结果
+                <span style={{ marginLeft: 'auto', fontSize: 12, opacity: 0.6 }}>
+                  已落盘：{result.report}
+                </span>
+              </div>
+              <div className="skill-body-md" dangerouslySetInnerHTML={{ __html: renderMarkdown(result.result) }} />
+            </div>
+
+            {result.picks.length > 0 && (
+              <div className="panel" style={{ marginTop: 14 }}>
+                <div className="panel-title"><IconIdea size={14} /> 可选选题（点一条存进选题库）</div>
+                {result.picks.map((p, i) => (
+                  <div key={`${p.title}-${i}`}
+                    style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: '8px 0',
+                             borderBottom: '1px solid rgba(0,0,0,0.06)' }}>
+                    <span style={{ flex: 1 }}>
+                      <span style={{ display: 'block' }}>{p.title}</span>
+                      <span style={{ display: 'block', fontSize: 12, opacity: 0.65, marginTop: 2 }}>{p.point}</span>
+                    </span>
+                    <button className="btn btn-ghost" style={{ padding: '2px 8px', fontSize: 12 }}
+                      onClick={() => void saveOne(p.title, p.point)}>存入</button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {(result.cards.openers.length + result.cards.templates.length) > 0 && (
+              <div className="panel" style={{ marginTop: 14 }}>
+                <div className="panel-title"><IconLayers size={14} /> 素材卡候选（人工搬进 Vault，不要直接入库）</div>
+                {[...result.cards.openers, ...result.cards.templates].map((c, i) => (
+                  <div key={i} style={{ padding: '8px 0', borderBottom: '1px solid rgba(0,0,0,0.06)' }}>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{c.content}</div>
+                    <div style={{ fontSize: 12, opacity: 0.6, marginTop: 4 }}>
+                      {c.来源} · {c.验证}
+                      <button className="btn btn-ghost" style={{ marginLeft: 8, padding: '0 6px', fontSize: 12 }}
+                        onClick={() => void copy(`${c.content}\n\n- ${c.来源}\n- 验证: ${c.验证}`)}>复制</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
         )}
       </div>
 

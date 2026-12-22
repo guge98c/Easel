@@ -6681,6 +6681,7 @@ async def api_wechat_breakdown(req: WechatBreakdownReq):
         "item": {k: item.get(k) for k in ("row", "title", "account", "publish_time",
                                           "reads", "likes", "mult", "viral")},
         "report": saved["rel"],
+        "result": result,
         "picks": picks,
         "cards": cards,
         "skeleton": breakdown.parse_skeleton(result),
