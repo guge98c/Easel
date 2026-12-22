@@ -1310,36 +1310,6 @@ export function retroGenerate(pubId: string): Promise<{
   return request(`/api/retro/publication/${pubId}/report`, { method: 'POST' });
 }
 
-// ⑤ 标题库 + 金句/切片库（拆解副产品，自动归档）
-export interface TitleItem {
-  id: string; title: string; formula: string; account: string; reads: string;
-  source: string; created_at: string;
-  audience?: string; scene?: string; shell?: string; core?: string;
-  metrics?: string; related_idea?: string; emotion?: string;
-}
-export interface SnippetItem {
-  id: string; type: string; content: string; account: string;
-  source: string; source_title: string; created_at: string;
-  audience?: string; scene?: string; shell?: string; core?: string;
-  metrics?: string; related_idea?: string; emotion?: string;
-}
-export interface MaterialStats {
-  titles_total: number; snippets_total: number;
-  title_formulas: Record<string, number>; snippet_types: Record<string, number>;
-}
-export function fetchMaterialTitles(q = '', formula = ''): Promise<{ items: TitleItem[]; count: number }> {
-  return request(`/api/materials/titles?q=${encodeURIComponent(q)}&formula=${encodeURIComponent(formula)}`);
-}
-export function fetchMaterialSnippets(q = '', type = ''): Promise<{ items: SnippetItem[]; count: number }> {
-  return request(`/api/materials/snippets?q=${encodeURIComponent(q)}&type=${encodeURIComponent(type)}`);
-}
-export function fetchMaterialStats(): Promise<MaterialStats> {
-  return request('/api/materials/stats');
-}
-export function ingestMaterials(): Promise<{ ok: boolean; titles: number; snippets: number; reports: number }> {
-  return request('/api/materials/ingest', { method: 'POST' });
-}
-
 // ⑥ Obsidian 素材库桥接（vault 目录：平台/账号/赛道，全量读取 + 避坑注入；IMA 方案已废弃）
 export interface VaultMaterial {
   source: string;

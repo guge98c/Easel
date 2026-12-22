@@ -576,12 +576,10 @@ AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """应用生命周期：启动/回收爆款库自动拆解任务与公众号扫码进程（替代已弃用的 on_event）。"""
+    """应用生命周期：启动/回收公众号扫码进程（替代已弃用的 on_event）。"""
     global _HARNESS_LOOP
     _HARNESS_LOOP = asyncio.get_running_loop()
-    _start_aizc_auto()   # 启动后台自动拆解（定义见 Aizc 爆款库段）
     yield
-    _stop_aizc_auto()
     tasks = list(_HARNESS_TASKS)
     for task in tasks:
         task.cancel()
@@ -6377,711 +6375,7 @@ async def api_ideas_delete(iid: str):
     return {"ok": True, "deleted": iid}
 
 
-# ════════════ Aizc 爆款库（纯追加段，2026-10-28）════════════
-# 只读消费 Aizc.csv（自包含：情报+拆解状态+正文，由 Windows 侧 grade-viral.py 生成，
-# 经 Windows↔NAS 目录同步到达 AIZC_PICK_DIR 挂载路径）。Easel 对 CSV 永远只读；
-# 拆解进度记在 outputs/_aizc_status.json（本机 overlay），不回写 CSV——
-# 管道每轮全量覆盖 Aizc.csv 且自带状态继承，容器回写必然与覆盖/同步互相冲账。
-import csv  # noqa: E402  纯追加段自带依赖，避免改头部导入区
 
-AIZC_DIR = Path(os.environ.get("AIZC_PICK_DIR") or (OUTPUTS_DIR / "aizc"))
-AIZC_PICK_FILE = AIZC_DIR / "Aizc.csv"
-AIZC_STATUS_FILE = OUTPUTS_DIR / "_aizc_status.json"
-AIZC_STATUSES = {"待拆", "拆解中", "已拆", "不拆", "拆解失败"}
-_AIZC_CACHE: dict = {"mtime": None, "rows": None, "error": ""}
-
-
-def _wx_link_key(url: str) -> str:
-    """微信文章稳定主键：取链接 sn 参数（重采会换一套会话参数，sn 不变；无 sn 退回整串 URL）。"""
-    u = (url or "").strip()
-    try:
-        q = urllib.parse.parse_qs(urllib.parse.urlparse(u).query)
-        return (q.get("sn") or [""])[0] or u
-    except Exception:
-        return u
-
-
-def _read_aizc_marks() -> dict:
-    if not AIZC_STATUS_FILE.is_file():
-        return {}
-    try:
-        d = json.loads(AIZC_STATUS_FILE.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
-
-
-def _write_aizc_marks(marks: dict) -> None:
-    OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = AIZC_STATUS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(marks, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(AIZC_STATUS_FILE)
-
-
-def _read_aizc_rows() -> tuple:
-    """读 Aizc.csv（utf-8-sig，按 mtime 缓存）。解析失败沿用上一份好数据
-    （目录同步可能写到一半，宁可给旧数据也不白屏）。返回 (rows|None, error)。"""
-    if not AIZC_PICK_FILE.is_file():
-        return None, f"未找到 Aizc.csv（AIZC_PICK_DIR={AIZC_DIR}）"
-    try:
-        mtime = AIZC_PICK_FILE.stat().st_mtime
-    except OSError as e:
-        return _AIZC_CACHE["rows"], f"读取失败：{e}"
-    if _AIZC_CACHE["rows"] is not None and _AIZC_CACHE["mtime"] == mtime:
-        return _AIZC_CACHE["rows"], ""
-    try:
-        with open(AIZC_PICK_FILE, encoding="utf-8-sig", newline="") as f:
-            rows = [r for r in csv.DictReader(f) if (r.get("标题") or "").strip()]
-        _AIZC_CACHE.update(mtime=mtime, rows=rows, error="")
-        return rows, ""
-    except Exception as e:
-        if _AIZC_CACHE["rows"] is not None:
-            _AIZC_CACHE["error"] = str(e)
-            return _AIZC_CACHE["rows"], f"解析失败（沿用上一份）：{e}"
-        return None, f"解析失败：{e}"
-
-
-def _aizc_item(r: dict, marks: dict) -> dict:
-    url = str(r.get("文章链接") or "").strip()
-    sn = _wx_link_key(url)
-    ov = marks.get(sn) if isinstance(marks.get(sn), dict) else {}
-    return {
-        "sn": sn,
-        "title": str(r.get("标题") or "").strip(),
-        "account": str(r.get("账号") or "").strip(),
-        "publishTime": str(r.get("发布时间") or "").strip(),
-        "reads": str(r.get("阅读量") or "").strip(),
-        "likes": str(r.get("点赞量") or "").strip(),
-        "url": url,
-        "interactionRate": str(r.get("互动率") or "").strip(),
-        "collectRate": str(r.get("收藏率") or "").strip(),
-        "reason": str(r.get("爆因") or "").strip(),
-        "articleGrade": str(r.get("文章档位") or "").strip(),
-        "accountGrade": str(r.get("账号档位") or "").strip(),
-        "subTrack": str(r.get("子赛道") or "").strip(),
-        "platform": str(r.get("平台") or "").strip(),
-        # overlay 优先：Easel 侧标记 > CSV 状态（管道维护）
-        "status": (ov.get("status") or str(r.get("拆解状态") or "").strip() or "待拆"),
-        "hasBody": bool(str(r.get("正文") or "").strip()),
-    }
-
-
-@app.get("/api/aizc/pick")
-async def api_aizc_pick():
-    """爆款库列表：情报+状态（不含正文，正文按需走 /api/aizc/article，库大了列表也不膨胀）。"""
-    rows, err = _read_aizc_rows()
-    if rows is None:
-        return {"items": [], "count": 0, "error": err, "updated": int(time.time())}
-    marks = _read_aizc_marks()
-    items = [_aizc_item(r, marks) for r in rows]
-    return {"items": items, "count": len(items), "error": err or None, "updated": int(time.time())}
-
-
-@app.get("/api/aizc/article")
-async def api_aizc_article(sn: str):
-    """单篇详情：正文+情报。拆解时按需取，保证拿到的是同步过来的最新正文。"""
-    rows, err = _read_aizc_rows()
-    if rows is None:
-        raise HTTPException(404, err or "Aizc.csv 不可读")
-    want = (sn or "").strip()
-    for r in rows:
-        if _wx_link_key(str(r.get("文章链接") or "")) == want:
-            item = _aizc_item(r, _read_aizc_marks())
-            item["body"] = str(r.get("正文") or "")
-            return {"item": item}
-    raise HTTPException(404, "未找到该文章（管道重跑后条目可能已更新，请刷新爆款库）")
-
-
-class AizcMarkItem(BaseModel):
-    sn: str
-    status: str
-    reason: str = ""
-
-
-@app.post("/api/aizc/mark")
-async def api_aizc_mark(req: AizcMarkItem):
-    """拆解进度标记：只写 Easel 自己的 _aizc_status.json，不动 CSV。"""
-    if req.status not in AIZC_STATUSES:
-        raise HTTPException(400, "status 取值须为 待拆/已拆/不拆")
-    sn = req.sn.strip()
-    if not sn:
-        raise HTTPException(400, "sn 不能为空")
-    marks = _read_aizc_marks()
-    marks[sn] = {"status": req.status, "reason": req.reason.strip(), "ts": int(time.time())}
-    _write_aizc_marks(marks)
-    return {"ok": True, "sn": sn, "status": req.status}
-
-
-# ── 自动拆解（2026-10-28 追加）──────────────────────────────
-# 后台轮询 Aizc.csv：发现「待拆」→ 串行拆解 → ①报告落 outputs/拆解/{日期}/{标题}.md
-# （agent 工作区内，对话时 AI 可读）②提炼 3 个选题入 _ideas.json 选题库 ③自动标记已拆。
-# 失败自动标记「拆解失败」并按 _AIZC_RETRY_GAP 退避重试（限流/超时同路径）。
-AIZC_OUT_DIR = OUTPUTS_DIR / "拆解"
-_AIZC_AUTO_TASK: asyncio.Task | None = None   # 后台主循环任务
-_AIZC_WAKE = asyncio.Event()                  # 手动触发唤醒（/api/aizc/auto）
-_AIZC_BUSY = asyncio.Lock()                   # 串行锁：同时只拆一篇，降低限流冲击
-_AIZC_RUNNING = False                         # 本轮扫描是否在跑（API 状态用）
-_AIZC_CURRENT: dict = {}                      # 正在拆解的条目（sn/title）
-_AIZC_LAST_SCAN = 0                           # 上次扫描时间戳
-_AIZC_MAX_RETRY = 3                           # 单篇最大重试次数
-_AIZC_RETRY_GAP = 180                         # 失败后重试间隔（秒）
-
-
-def _aizc_mark(sn: str, status: str, reason: str = "") -> None:
-    """写一条进度标记（自动拆解专用：带重试计数）。"""
-    marks = _read_aizc_marks()
-    prev = marks.get(sn) if isinstance(marks.get(sn), dict) else {}
-    marks[sn] = {
-        "status": status,
-        "reason": reason,
-        "ts": int(time.time()),
-        "retry": int(prev.get("retry") or 0) + (1 if status == "拆解失败" else 0),
-    }
-    _write_aizc_marks(marks)
-
-
-def _aizc_build_prompt(item: dict, body: str) -> str:
-    """自动拆解提示词：与前端拆解页模板一致，末尾追加结构化选题清单区间。"""
-    account = item.get("account") or ""
-    intel = (f"【爆款情报卡】账号：{account}" +
-             (f"（账号档位 {item.get('accountGrade')}）" if item.get("accountGrade") else "") +
-             (f"｜文章档位 {item.get('articleGrade')}" if item.get("articleGrade") else "") +
-             f"｜爆因：{item.get('reason') or '未标注'}" +
-             (f"｜互动率 {item.get('interactionRate')}" if item.get("interactionRate") else "") +
-             (f"｜收藏率 {item.get('collectRate')}" if item.get("collectRate") else "") +
-             (f"｜阅读 {item.get('reads')}" if item.get("reads") else "") +
-             (f"｜发布 {item.get('publishTime')}" if item.get("publishTime") else "") + "\n")
-    platform = (item.get("platform") or "").strip()
-    PLATFORM_SPEC = {
-        "公众号": "重点拆解：标题技巧、开头钩子、金句/观点密度、长文结构、引发转发的情绪点。",
-        "知乎": "重点拆解：问题切入角度、专业可信度构建、长回答逻辑骨架、高赞答主话术。",
-        "B站": "重点拆解：视频开头3秒钩子、信息密度节奏、弹幕/评论共鸣点、封面与标题配合。",
-        "小红书": "重点拆解：20字内标题、emoji节奏、封面文案、种草/痛点结构、话题标签、首图钩子。",
-        "抖音": "重点拆解：口播黄金3秒、逐句脚本结构、画面提示、转折设计、引导互动/关注的钩子。",
-        "视频号": "重点拆解：社交转发触发点、熟人关系共鸣、口播节奏、结尾引导分享。",
-        "快手": "重点拆解：老铁信任感构建、真实接地气人设、原生感口播、评论区互动。",
-    }
-    platform_tip = PLATFORM_SPEC.get(platform, "（未标注平台，按通用图文爆款拆解）")
-    return (
-        f"你是爆款内容拆解专家（目标平台：{platform or '通用'}）。{platform_tip}\n" + "拆解下面这条内容，用中文分点输出：\n" +
-        "1. **一句话概括**\n"
-        "2. **钩子拆解**：开头为什么抓人\n"
-        "3. **结构套路**：分段/节奏/信息编排\n"
-        "4. **为什么会火**：情绪/共鸣/实用/争议点（结合上方情报卡的爆因与互动数据）\n"
-        "5. **可复制模板**：把套路抽象成我能直接套用的结构框架\n"
-        "6. **借这个套路可做的 3 个选题**\n\n"
-        f"{intel}待拆解内容：\n{body}\n\n"
-        "最后另起一行输出选题清单，格式严格如下（不要代码块、不要其他文字）：\n"
-        "=====选题清单START=====\n"
-        "1. 选题一标题｜一句话要点\n"
-        "2. 选题二标题｜一句话要点\n"
-        "3. 选题三标题｜一句话要点\n"
-        "=====选题清单END====="
-    )
-
-
-def _aizc_save_report(item: dict, result: str) -> Path:
-    """拆解报告落库 outputs/拆解/{日期}/{标题}.md（agent 工作区内，AI 可读、前端内容库可见）。"""
-    day = time.strftime("%Y-%m-%d")
-    d = AIZC_OUT_DIR / day
-    d.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r'[\\/:*?"<>|\s]+', '_', (item.get("title") or "未命名")).strip("_")[:60] or "未命名"
-    path = d / f"{safe}.md"
-    n = 2
-    while path.exists():
-        path = d / f"{safe}-{n}.md"
-        n += 1
-    head = (
-        f"# 拆解报告：{item.get('title') or ''}\n\n"
-        f"- 账号：{item.get('account') or ''} ｜ 发布：{item.get('publishTime') or ''} ｜ "
-        f"爆因：{item.get('reason') or ''} ｜ 互动率：{item.get('interactionRate') or ''} ｜ "
-        f"收藏率：{item.get('collectRate') or ''} ｜ 阅读：{item.get('reads') or ''}\n"
-        f"- 文章档位：{item.get('articleGrade') or ''} ｜ 账号档位：{item.get('accountGrade') or ''} ｜ "
-        f"子赛道：{item.get('subTrack') or ''}\n"
-        f"- 原文链接：{item.get('url') or ''}\n"
-        f"- 拆解时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"- 拆解引擎：Easel 自动拆解（opencode harness）\n\n"
-        "---\n\n## 拆解结果\n\n"
-    )
-    path.write_text(head + result.strip() + "\n", encoding="utf-8")
-    return path
-
-
-def _aizc_extract_ideas(result: str, item: dict) -> list[dict]:
-    """从拆解结果解析选题清单区间，每行 `N. 标题｜要点`，最多 3 条入 _ideas.json。"""
-    m = re.search(r"=====选题清单START=====(.*?)=====选题清单END=====", result, re.S)
-    if not m:
-        return []
-    ideas = []
-    for line in m.group(1).splitlines():
-        line = line.strip()
-        m2 = re.match(r"^\d+[\.、]\s*(.+?)(?:\s*[｜|]\s*(.*))?$", line)
-        if not m2:
-            continue
-        title = re.sub(r"^[【\[]|[】\]]$", "", m2.group(1).strip()).strip()
-        note = (m2.group(2) or "").strip()
-        if not title or title.startswith("====="):
-            continue
-        ideas.append({
-            "id": uuid.uuid4().hex[:12],
-            "title": title[:60],
-            "note": (f"{note[:120]}\n" if note else "") +
-                    f"来源拆解：{item.get('account') or ''}《{(item.get('title') or '')[:40]}》",
-            "source": f"Aizc自动拆解-{item.get('account') or '未知账号'}",
-            "status": "pending",
-        })
-        if len(ideas) >= 3:
-            break
-    return ideas
-
-
-async def _aizc_run_one(prompt: str) -> str:
-    """用 harness（opencode）跑一次拆解，返回结果文本；错误抛 RuntimeError。
-    复用 _run_harness_chat（interactive=False，无权限确认），每次全新会话不续接。"""
-    runtime = _harness_settings()["runtime"]
-    if runtime in ("api", "openclaw"):
-        raise RuntimeError(f"当前 runtime={runtime} 不支持后台自动拆解（需 opencode/原生 harness）")
-    sk = f"aizc-{uuid.uuid4().hex[:12]}"
-    request = ChatRequest(message=prompt, sessionId=sk)
-    errors = []
-
-    def emit(kind, text):
-        if kind == "error":
-            errors.append(text)
-
-    try:
-        result = await _run_harness_chat(request, sk, prompt, runtime, _harness_settings(), emit,
-                                         TIMEOUT_DIRECT, interactive=False)
-    except Exception as e:
-        raise RuntimeError(_scrub_secrets(str(e))[-300:]) from e
-    if errors:
-        raise RuntimeError(_scrub_secrets(errors[0])[-300:])
-    return result or "（无输出）"
-
-
-async def _aizc_process_one(item: dict) -> None:
-    """拆解单篇：报告落库 → S/A+存素材库（写稿AI用）→ A/B（3天内）再入选题库（人审核）→ 标记已拆；失败标记拆解失败待重试。"""
-    sn = item["sn"]
-    _aizc_mark(sn, "拆解中", "自动拆解进行中")
-    body = str(item.get("body") or "")
-    if not body:
-        rows, _ = _read_aizc_rows()
-        for r in rows or []:
-            if _wx_link_key(str(r.get("文章链接") or "")) == sn:
-                body = str(r.get("正文") or "")
-                item["title"] = str(r.get("标题") or item.get("title") or "")
-                break
-    prompt = _aizc_build_prompt(item, body or "（该条目无正文，仅凭情报卡拆解）")
-    try:
-        result = await _aizc_run_one(prompt)
-    except Exception as e:
-        msg = str(e)
-        limited = any(k in msg.lower() for k in ("rpm", "tpm", "429", "quota", "exhaust", "rate limit", "限流"))
-        _aizc_mark(sn, "拆解失败", f"{'限流' if limited else '拆解错误'}：{msg[:120]}")
-        return
-    try:
-        path = _aizc_save_report(item, result)
-        try:
-            _materials_ingest_from_report(item, path, result)   # S/A+：提炼标题库/切片库（写稿AI用）
-        except Exception:
-            pass
-        # A/B 档位 + 最近3天：提炼选题入 _ideas.json（人审核，不想要的可手动踢除）
-        grade = (item.get("articleGrade") or "").strip()
-        ideas = []
-        if grade in ("A", "B"):
-            pub_time = str(item.get("publishTime") or "").strip()
-            try:
-                pub_date = datetime.strptime(pub_time[:10], "%Y-%m-%d")
-                if pub_date >= datetime.now() - timedelta(days=3):
-                    ideas = _aizc_extract_ideas(result, item)
-                    if ideas:
-                        existing = _read_ideas()
-                        existing.extend(ideas)
-                        _write_ideas(existing)
-            except Exception:
-                pass  # 日期解析失败不影响主流程
-        parts = [f"报告：{path.name}"]
-        if grade in ("S", "A+"):
-            parts.append("已存素材库（S/A+框架/金句，写稿AI用）")
-        elif grade in ("A", "B") and ideas:
-            parts.append(f"已入选题库（{len(ideas)}条，人审核）")
-        elif grade in ("A", "B"):
-            parts.append("已存素材库（A/B框架）")
-        _aizc_mark(sn, "已拆", "；".join(parts))
-    except Exception as e:
-        _aizc_mark(sn, "拆解失败", f"落库失败：{str(e)[:120]}")
-
-
-async def _aizc_auto_tick() -> None:
-    """一轮扫描：找出应拆条目（待拆 / 失败待重试），串行拆解。"""
-    global _AIZC_RUNNING, _AIZC_LAST_SCAN
-    if _AIZC_BUSY.locked():
-        return
-    _AIZC_RUNNING = True
-    _AIZC_LAST_SCAN = int(time.time())
-    try:
-        rows, _ = _read_aizc_rows()
-        if rows is None:
-            return
-        marks = _read_aizc_marks()
-        now = int(time.time())
-        todo = []
-        for r in rows:
-            item = _aizc_item(r, marks)
-            st = item["status"]
-            if st == "待拆":
-                todo.append(item)
-            elif st == "拆解失败":
-                m = marks.get(item["sn"]) or {}
-                if int(m.get("retry") or 0) < _AIZC_MAX_RETRY and now - int(m.get("ts") or 0) >= _AIZC_RETRY_GAP:
-                    todo.append(item)
-        todo = [t for t in todo if marks.get(t["sn"], {}).get("status") != "拆解中"]
-        for item in todo:
-            async with _AIZC_BUSY:
-                _AIZC_CURRENT.update(sn=item["sn"], title=item["title"])
-                try:
-                    await _aizc_process_one(item)
-                except Exception as e:
-                    _aizc_mark(item["sn"], "拆解失败", f"未知错误：{str(e)[:120]}")
-                finally:
-                    _AIZC_CURRENT.clear()
-                    await asyncio.sleep(20)  # 串行间隔，降低限流冲击
-    finally:
-        _AIZC_RUNNING = False
-
-
-async def _aizc_auto_loop() -> None:
-    """后台主循环：60s 轮询 + 事件唤醒（/api/aizc/auto 立即触发）。"""
-    while True:
-        try:
-            await _aizc_auto_tick()
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(_AIZC_WAKE.wait(), timeout=60)
-        except asyncio.TimeoutError:
-            pass
-        _AIZC_WAKE.clear()
-
-
-def _start_aizc_auto() -> None:
-    global _AIZC_AUTO_TASK
-    if _AIZC_AUTO_TASK is None or _AIZC_AUTO_TASK.done():
-        _AIZC_AUTO_TASK = asyncio.create_task(_aizc_auto_loop())
-
-
-def _stop_aizc_auto() -> None:
-    global _AIZC_AUTO_TASK
-    if _AIZC_AUTO_TASK is not None:
-        _AIZC_AUTO_TASK.cancel()
-        _AIZC_AUTO_TASK = None
-
-
-@app.post("/api/aizc/auto")
-async def api_aizc_auto_trigger():
-    """手动触发一轮自动拆解（立即唤醒，不等 60s 轮询）。"""
-    _AIZC_WAKE.set()
-    return {"ok": True, "message": "已唤醒自动拆解"}
-
-
-@app.get("/api/aizc/auto/status")
-async def api_aizc_auto_status():
-    rows, _ = _read_aizc_rows()
-    marks = _read_aizc_marks()
-    counts = {"待拆": 0, "拆解中": 0, "已拆": 0, "不拆": 0, "拆解失败": 0}
-    for r in rows or []:
-        st = _aizc_item(r, marks)["status"]
-        counts[st] = counts.get(st, 0) + 1
-    return {
-        "running": _AIZC_RUNNING,
-        "current": _AIZC_CURRENT,
-        "lastScan": _AIZC_LAST_SCAN,
-        "counts": counts,
-        "sleeping": _AIZC_AUTO_TASK is not None and not _AIZC_AUTO_TASK.done(),
-    }
-# ── Aizc 爆款库段结束 ──
-
-
-# ══════════════════════════════════════════════════════════════════
-# 新增段 ⑤ 标题库 + 金句/切片库（行业标准素材分层：拆解副产品自动归档）
-# 标题库 outputs/_titles.json：爆款标题 + 公式分类（数字/痛点/悬念/利益/对比/情感/命令/疑问/其他）
-# 切片库 outputs/_snippets.json：钩子 / 结构套路 / 火因 / 可复制模板 / 金句
-# 来源可追溯：每条 source = 拆解报告路径，source_title = 原文标题
-# 触发：拆解完成自动提炼（_aizc_process_one 挂载）+ POST /api/materials/ingest 增量补历史报告
-# ══════════════════════════════════════════════════════════════════
-
-TITLES_FILE = OUTPUTS_DIR / "_titles.json"
-SNIPPETS_FILE = OUTPUTS_DIR / "_snippets.json"
-
-
-def _read_titles() -> list[dict]:
-    try:
-        return json.loads(TITLES_FILE.read_text(encoding="utf-8")) if TITLES_FILE.is_file() else []
-    except Exception:
-        return []
-
-
-def _write_titles(items: list[dict]) -> None:
-    tmp = TITLES_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(TITLES_FILE)
-
-
-def _read_snippets() -> list[dict]:
-    try:
-        return json.loads(SNIPPETS_FILE.read_text(encoding="utf-8")) if SNIPPETS_FILE.is_file() else []
-    except Exception:
-        return []
-
-
-def _write_snippets(items: list[dict]) -> None:
-    tmp = SNIPPETS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(SNIPPETS_FILE)
-
-
-_TITLE_FORMULA_RULES = [
-    ("数字型", lambda t: re.search(r"\d", t) is not None),
-    ("痛点型", lambda t: any(k in t for k in
-        ("为什么", "怎么办", "别再", "千万别", "后悔", "坑", "难", "焦虑", "失败", "裁员", "失业", "痛苦", "中年"))),
-    ("悬念型", lambda t: any(k in t for k in
-        ("揭秘", "真相", "竟然", "没想到", "居然", "秘密", "内幕", "谁也没想到", "直到"))),
-    ("利益型", lambda t: any(k in t for k in
-        ("免费", "必备", "必看", "指南", "秘籍", "全攻略", "收藏", "干货", "清单", "最全", "一文"))),
-    ("对比型", lambda t: any(k in t for k in (" vs ", "对比", "还是", "不如", "取代", "和", "与"))),
-    ("情感型", lambda t: any(k in t for k in
-        ("爱", "恨", "泪", "哭", "心疼", "扎心", "治愈", "崩溃", "心酸", "温暖", "感动"))),
-    ("命令型", lambda t: any(k in t for k in ("请", "记住", "一定要", "务必", "停止", "开始", "抓紧", "趁"))),
-    ("疑问型", lambda t: t.rstrip().endswith(("？", "?", "吗", "呢", "啥", "怎么"))),
-]
-
-
-def _classify_title(title: str) -> str:
-    for name, rule in _TITLE_FORMULA_RULES:
-        if rule(title):
-            return name
-    return "其他"
-
-
-def _strip_md(text: str) -> str:
-    """去掉 markdown 标记，压成单行纯文本。
-    只清行首的标题/引用/列表符号与行内 * ` 强调；保留正文连字符（如 3-4、T+N 不被打断）。"""
-    text = text or ""
-    text = re.sub(r"^[ \t]*#{1,6}[ \t]*", "", text, flags=re.M)   # 行首标题 #
-    text = re.sub(r"^[ \t]*>[ \t]?", "", text, flags=re.M)        # 行首引用 >
-    text = re.sub(r"^[ \t]*[-*+][ \t]+", "", text, flags=re.M)    # 无序列表符号
-    text = text.replace("`", "")                                  # 行内代码
-    text = re.sub(r"\*{1,3}", "", text)                           # 加粗/斜体
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _materials_ingest_from_report(item: dict, report_path: Path, result: str) -> dict:
-    """从一份拆解报告提炼：标题 1 条 + 切片若干（钩子/结构套路/火因/可复制模板 + 最多 2 条金句）。
-    幂等：以 报告路径+标题 / 报告路径+类型 去重。返回新增计数。"""
-    src = str(report_path)
-    src_title = str(item.get("title") or "")
-    account = str(item.get("account") or "")
-    reads = str(item.get("reads") or "")
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
-    added_t = added_s = 0
-
-    if src_title:
-        titles = _read_titles()
-        if not any(x.get("source") == src and x.get("title") == src_title for x in titles):
-            titles.insert(0, {
-                "id": uuid.uuid4().hex[:12],
-                "title": src_title[:80],
-                "formula": _classify_title(src_title),
-                "account": account, "reads": reads,
-                "source": src, "created_at": now,
-            })
-            _write_titles(titles)
-            added_t = 1
-
-    if not (result and result.strip()):
-        return {"titles": added_t, "snippets": added_s}
-    snippets = _read_snippets()
-    exist = {(x.get("source"), x.get("type")) for x in snippets}
-
-    # 按编号段精确切分：'2. **钩子拆解**：正文' 每段正文截止到下一个行首编号项，
-    # 不再把后文（结构套路/火因/模板/选题清单）一起吞进来。
-    sec_pat = re.compile(
-        r"^[ \t]*\d+[\.、][ \t]*\**\s*(?P<head>[^*：:]+?)\**\s*[：:][ \t]*"
-        r"(?P<body>.*?)(?=^[ \t]*\d+[\.、]|\Z)",
-        re.S | re.M,
-    )
-    sections: dict = {}
-    for m in sec_pat.finditer(result):
-        head = _strip_md(m.group("head")).strip(" 。.，,：:")
-        body = _strip_md(m.group("body"))
-        if head and body:
-            sections.setdefault(head, body)
-
-    # 段标题 → 切片类型；只取本段自己的正文，封顶 240 字
-    for head, typ in (("钩子拆解", "钩子"), ("结构套路", "结构套路"),
-                      ("为什么会火", "火因"), ("可复制模板", "可复制模板")):
-        content = (sections.get(head) or "")[:240]
-        if content and (src, typ) not in exist:
-            snippets.insert(0, {
-                "id": uuid.uuid4().hex[:12], "type": typ, "content": content,
-                "account": account, "source": src, "source_title": src_title[:60],
-                "created_at": now,
-            })
-            exist.add((src, typ))
-            added_s += 1
-
-    # 金句：成对引号内的短句，按内容去重，最多 2 条
-    added_q = 0
-    exist_q = {x.get("content") for x in snippets
-               if x.get("type") == "金句" and x.get("source") == src}
-    for q in re.findall(r"[“\"]([^”\"]{6,50})[”\"]", result):
-        q = q.strip()
-        if q and added_q < 2 and q not in exist_q:
-            snippets.insert(0, {
-                "id": uuid.uuid4().hex[:12], "type": "金句", "content": q,
-                "account": account, "source": src, "source_title": src_title[:60],
-                "created_at": now,
-            })
-            exist_q.add(q)
-            added_q += 1
-            added_s += 1
-    if added_s:
-        _write_snippets(snippets)
-    return {"titles": added_t, "snippets": added_s}
-
-
-@app.get("/api/materials/titles")
-async def api_materials_titles(q: str = "", formula: str = ""):
-    """标题库：可筛选（关键词 / 公式分类）。"""
-    items = _read_titles()
-    if q:
-        items = [x for x in items if q in (x.get("title") or "")]
-    if formula:
-        items = [x for x in items if (x.get("formula") or "") == formula]
-    return {"items": items, "count": len(items)}
-
-
-@app.get("/api/materials/snippets")
-async def api_materials_snippets(q: str = "", type: str = ""):
-    """切片库：可筛选（关键词 / 类型：钩子/结构套路/火因/可复制模板/金句）。"""
-    items = _read_snippets()
-    if q:
-        items = [x for x in items if q in (x.get("content") or "")]
-    if type:
-        items = [x for x in items if (x.get("type") or "") == type]
-    return {"items": items, "count": len(items)}
-
-
-@app.get("/api/materials/stats")
-async def api_materials_stats():
-    """素材库统计：标题按公式分类分布 + 切片按类型分布。"""
-    titles, snippets = _read_titles(), _read_snippets()
-    t_dist: dict = {}
-    for x in titles:
-        k = x.get("formula") or "其他"
-        t_dist[k] = t_dist.get(k, 0) + 1
-    s_dist: dict = {}
-    for x in snippets:
-        k = x.get("type") or "其他"
-        s_dist[k] = s_dist.get(k, 0) + 1
-    return {"titles_total": len(titles), "snippets_total": len(snippets),
-            "title_formulas": t_dist, "snippet_types": s_dist}
-
-
-@app.post("/api/materials/ingest")
-async def api_materials_ingest():
-    """扫描 outputs/拆解/ 全部历史报告增量提炼（幂等，可反复跑）。"""
-    total = {"titles": 0, "snippets": 0, "reports": 0}
-    if AIZC_OUT_DIR.is_dir():
-        for md in sorted(AIZC_OUT_DIR.rglob("*.md")):
-            try:
-                txt = md.read_text(encoding="utf-8")
-            except Exception:
-                continue
-            item = {}
-            m = re.search(r"# 拆解报告：(.+)", txt)
-            if m:
-                item["title"] = m.group(1).strip()
-            for key, label in (("account", "账号"), ("reads", "阅读")):
-                m = re.search(rf"{label}[：:]\s*([^\n｜|]+)", txt)
-                if m:
-                    item[key] = m.group(1).strip()
-            body = txt.split("---\n\n## 拆解结果\n\n", 1)[-1] if "---\n\n## 拆解结果\n\n" in txt else txt
-            r = _materials_ingest_from_report(item, md, body)
-            total["titles"] += r["titles"]
-            total["snippets"] += r["snippets"]
-            total["reports"] += 1
-    return {"ok": True, **total}
-
-
-# ══════════════════════════════════════════════════════════════════
-# 新增段 ① A/B/C 数据挂载：避坑红线（C）+ 腰部留存（A/B）
-# 只读 /data/aizc 同一活目录（Windows 改动 → 飞牛同步 → 本接口即时可见）
-# ══════════════════════════════════════════════════════════════════
-import sqlite3  # noqa: E402  纯追加段自带依赖，避免改头部导入区
-
-AIZC_PITFALL_FILE = AIZC_DIR / "C级避坑清单.md"
-AIZC_RETENTION_A = AIZC_DIR / "A级留存.csv"
-AIZC_RETENTION_B = AIZC_DIR / "B级留存.csv"
-_AIZC_RET_CACHE: dict = {"mtime": None, "data": None}   # 合并缓存（A/B 同目录同批同步）
-
-
-def _read_retention_csv(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    try:
-        with open(path, encoding="utf-8-sig", newline="") as f:
-            return [r for r in csv.DictReader(f) if (r.get("标题") or "").strip()]
-    except Exception:
-        return []
-
-
-def _read_aizc_retention() -> dict:
-    """A/B 留存条目：公众号→账号，阅读/在看/点赞/转发/评论/收藏原样带出（页面展示用）。"""
-    try:
-        mtime = max(AIZC_RETENTION_A.stat().st_mtime if AIZC_RETENTION_A.is_file() else 0,
-                    AIZC_RETENTION_B.stat().st_mtime if AIZC_RETENTION_B.is_file() else 0)
-    except OSError:
-        mtime = 0
-    if _AIZC_RET_CACHE["data"] is not None and _AIZC_RET_CACHE["mtime"] == mtime:
-        return _AIZC_RET_CACHE["data"]
-    def _fmt(r: dict) -> dict:
-        def _g(*names: str) -> str:
-            for n in names:
-                if r.get(n):
-                    return str(r[n])
-            return ""
-        return {"公众号": _g("公众号", "账号"), "作者": _g("作者"),
-                "时间": _g("时间", "发布时间"), "标题": _g("标题"),
-                "阅读数": _g("阅读数", "阅读量"), "在看数": _g("在看数", "在看量"),
-                "点赞数": _g("点赞数", "点赞量"), "转发数": _g("转发数", "转发量"),
-                "评论数": _g("评论数", "评论量"), "收藏数": _g("收藏数", "收藏量")}
-    data = {
-        "a": [_fmt(r) for r in _read_retention_csv(AIZC_RETENTION_A)],
-        "b": [_fmt(r) for r in _read_retention_csv(AIZC_RETENTION_B)],
-    }
-    _AIZC_RET_CACHE.update(mtime=mtime, data=data)
-    return data
-
-
-@app.get("/api/aizc/pitfall")
-async def api_aizc_pitfall():
-    """C 级避坑清单（写稿前对照自查的反面案例）。"""
-    if not AIZC_PITFALL_FILE.is_file():
-        return {"found": False, "text": "", "items": []}
-    text = AIZC_PITFALL_FILE.read_text(encoding="utf-8")
-    items = []
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith(("-", "1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9.", "0.", "*")):
-            items.append(line.lstrip("-* "))
-    return {"found": True, "text": text[:6000], "items": items[:30]}
-
-
-@app.get("/api/aizc/retention")
-async def api_aizc_retention():
-    """A/B 级留存（已发布样本，非选题池）：A=已被验证的腰部池，B=观察池。"""
-    return _read_aizc_retention()
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -7298,6 +6592,176 @@ async def api_vault_file(platform: str, account: str, path: str):
         return {"name": target.name, "content": target.read_text(encoding="utf-8", errors="ignore")}
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
+
+# ══════════════════════════════════════════════════════════════════
+# 公众号拆解线：取料 → 拆解 → 报告 → 选题 → 素材卡候选
+# 取料只读待拆表（容器对表永远只读）；台账记 outputs/_wechat_records.json
+# 规矩：发文满 7 天 / 同题取阅读最高 / 已拆跳过；每篇独立会话，串行跑
+# ══════════════════════════════════════════════════════════════════
+
+WECHAT_DATA_DIR = Path(os.environ.get("WECHAT_DATA_DIR") or os.path.join(str(VAULT_ROOT), "data"))
+_WECHAT_BATCH: dict = {"job": None}     # 进程内批量状态，不做持久化队列
+
+
+def _wechat_mod(name: str):
+    """按文件路径载入 web/ 下的拆解模块，避免依赖 sys.path 与包结构。"""
+    import importlib.util as _ilu
+    path = Path(__file__).resolve().parent / f"{name}.py"
+    spec = _ilu.spec_from_file_location(f"easel_web_{name}", path)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class WechatBreakdownReq(BaseModel):
+    row: int | None = None      # 按表行号取料；不传则取可拆里阅读最高那篇
+    title: str = ""             # 贴正文模式用
+    account: str = ""
+    body: str = ""              # 有正文 = 贴正文模式，不读表
+    force: bool = False         # 跳过规矩校验与判重
+
+
+class WechatBatchReq(BaseModel):
+    limit: int = 3
+    force: bool = False
+
+
+@app.get("/api/wechat/pending")
+async def api_wechat_pending():
+    """待拆列表：可拆 / 被跳过（附原因）。表不存在时明确提示，不报错。"""
+    pending = _wechat_mod("wechat_pending")
+    data = pending.listing(WECHAT_DATA_DIR)
+    data["data_dir"] = str(WECHAT_DATA_DIR)
+    return data
+
+
+@app.post("/api/wechat/breakdown")
+async def api_wechat_breakdown(req: WechatBreakdownReq):
+    """拆一篇：按表取料，或直接贴正文。同步等结果（约 1-3 分钟）。"""
+    pending = _wechat_mod("wechat_pending")
+    breakdown = _wechat_mod("wechat_breakdown")
+
+    if req.body.strip():
+        body = req.body.strip()
+        title = (req.title or "").strip() or "手动贴入"
+        item = {"row": None, "key": "manual:" + hashlib.sha256((title + body[:400]).encode("utf-8")).hexdigest()[:16],
+                "title": title, "account": (req.account or "手动").strip(), "publish_time": "",
+                "reads": 0, "likes": 0, "link": "", "interact": "", "fav": "", "viral": "",
+                "mult": "", "avg": "", "track": "", "status": "", "body": body}
+    else:
+        picked = pending.pick(WECHAT_DATA_DIR, row_no=req.row)
+        if not picked.get("ok"):
+            raise HTTPException(400, picked.get("error") or "取料失败")
+        item = picked["item"]
+        if picked.get("warning") and not req.force:
+            raise HTTPException(409, f"这行按规矩不该拆：{picked['warning']}。确认要拆请带 force=true")
+        if not req.force and breakdown.is_done(OUTPUTS_DIR, item.get("key") or ""):
+            raise HTTPException(409, "这篇台账里已有记录，拆过了。确认重拆请带 force=true")
+
+    prompt = breakdown.build_prompt(item)
+    session_id = f"wechat-tj-{uuid.uuid4().hex[:10]}"
+    try:
+        result = await asyncio.to_thread(run_agent_sync, prompt, 900, session_id)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"调用模型失败：{exc}")
+
+    reason = breakdown.looks_failed(result)
+    if reason:
+        raise HTTPException(502, reason)
+
+    picks = breakdown.parse_picks(result)
+    cards = breakdown.parse_cards(result, item)
+    saved = breakdown.write_report(OUTPUTS_DIR, item, result, cards)
+    entry = breakdown.record_done(OUTPUTS_DIR, item, saved["rel"], picks=len(picks))
+
+    return {
+        "ok": True,
+        "item": {k: item.get(k) for k in ("row", "title", "account", "publish_time",
+                                          "reads", "likes", "mult", "viral")},
+        "report": saved["rel"],
+        "picks": picks,
+        "cards": cards,
+        "skeleton": breakdown.parse_skeleton(result),
+        "record": entry,
+        "session": session_id,
+    }
+
+
+async def _wechat_batch_run(limit: int, force: bool, job: dict) -> None:
+    """批量串行拆：每篇独立会话，失败不阻塞下一篇。"""
+    pending = _wechat_mod("wechat_pending")
+    breakdown = _wechat_mod("wechat_breakdown")
+    picked_rows: list[int] = []
+    listing = pending.listing(WECHAT_DATA_DIR)
+    for brief in listing.get("eligible") or []:
+        if len(picked_rows) >= max(1, min(limit, 5)):
+            break
+        row_item = pending.pick(WECHAT_DATA_DIR, row_no=brief["row"])
+        if not row_item.get("ok"):
+            continue
+        key = row_item["item"].get("key") or ""
+        if not force and key and breakdown.is_done(OUTPUTS_DIR, key):
+            continue
+        picked_rows.append(brief["row"])
+
+    job["total"] = len(picked_rows)
+    for row_no in picked_rows:
+        job["current"] = row_no
+        entry: dict = {"row": row_no}
+        try:
+            picked = pending.pick(WECHAT_DATA_DIR, row_no=row_no)
+            if not picked.get("ok"):
+                entry.update(ok=False, error=picked.get("error"))
+                job["items"].append(entry)
+                continue
+            item = picked["item"]
+            prompt = breakdown.build_prompt(item)
+            sid = f"wechat-tj-{uuid.uuid4().hex[:10]}"
+            result = await asyncio.to_thread(run_agent_sync, prompt, 900, sid)
+            reason = breakdown.looks_failed(result)
+            if reason:
+                entry.update(ok=False, error=reason, title=item.get("title"))
+                job["items"].append(entry)
+                continue
+            picks = breakdown.parse_picks(result)
+            cards = breakdown.parse_cards(result, item)
+            saved = breakdown.write_report(OUTPUTS_DIR, item, result, cards)
+            breakdown.record_done(OUTPUTS_DIR, item, saved["rel"], picks=len(picks))
+            entry.update(ok=True, title=item.get("title"), report=saved["rel"],
+                         picks=len(picks), cards={k: len(v) for k, v in cards.items()})
+            job["items"].append(entry)
+        except Exception as exc:  # noqa: BLE001
+            entry.update(ok=False, error=str(exc)[:200])
+            job["items"].append(entry)
+        finally:
+            job["done"] = len(job["items"])
+    job["running"] = False
+    job["finished"] = time.strftime("%H:%M:%S")
+    job["current"] = None
+
+
+@app.post("/api/wechat/breakdown/batch")
+async def api_wechat_batch(req: WechatBatchReq):
+    """批量拆（后台任务，立即返回），用 /api/wechat/breakdown/status 看进度。"""
+    current = _WECHAT_BATCH.get("job")
+    if current and current.get("running"):
+        raise HTTPException(409, "已有一轮批量在跑，等它跑完")
+    job = {"running": True, "started": time.strftime("%H:%M:%S"), "finished": "",
+           "total": 0, "done": 0, "current": None, "items": []}
+    _WECHAT_BATCH["job"] = job
+    asyncio.create_task(_wechat_batch_run(req.limit, req.force, job))
+    return {"ok": True, "job": {k: job[k] for k in ("running", "started", "total", "done")}}
+
+
+@app.get("/api/wechat/breakdown/status")
+async def api_wechat_batch_status():
+    """批量进度 + 台账最近记录。"""
+    breakdown = _wechat_mod("wechat_breakdown")
+    records = breakdown.load_records(OUTPUTS_DIR)
+    return {"job": _WECHAT_BATCH.get("job"), "records": records[-10:], "records_total": len(records)}
+
 
 if __name__ == "__main__":
     import uvicorn
