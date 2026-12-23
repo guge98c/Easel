@@ -201,7 +201,7 @@ README 的品牌图、海报、案例图片和视频统一保存在 `assets/read
 
 ## 🚀 快速开始
 
-环境要求：Linux、macOS 或 Windows 10/11、Python 3.10 及以上、Python `venv` 模块和 `git`。安装向导会检查 Node.js 24.22.1+（24.x）、26.12.1+（26.x）或 27+（25.x 不兼容）、FFmpeg、Playwright/Chromium；缺少 Node.js 时会按系统给出安装引导。
+环境要求：Linux、macOS 或 Windows 10/11、Python 3.10 及以上（Windows 安装器选择 3.10–3.14，以兼容 onnxruntime wheel）、Python `venv` 模块和 `git`。安装向导会检查 Node.js 24.22.1+（24.x）、26.12.1+（26.x）或 27+（25.x 不兼容）、FFmpeg、Playwright/Chromium；缺少 Node.js 时会按系统给出安装引导。
 
 ```bash
 git clone https://github.com/ZJU-REAL/Easel.git
@@ -233,6 +233,10 @@ Windows 安装器会优先通过 `winget` 自动安装缺失的 Python 3.10+、N
 **模型 API Key 在浏览器里配，安装器不再在终端询问。** 装完运行 `easel web`，首次打开会直接停在「设置 → 模型配置」，填入 Key 保存即可 —— Easel 会自动写好 OpenClaw 配置并重启 gateway，不需要再跑一遍 `setup.sh`。相比终端向导，这里还能拉取可用模型列表、做连通性自测。也可以直接编辑 `.env` 填好 Key，再运行 `easel doctor` 复检。
 
 安装器全程非交互（只有「是否创建 `.venv`」一问，非交互环境下按默认值），适合 CI 与自动化。非致命问题（FFmpeg、Chromium、gateway 启动、模型未配置等）会收集起来在结尾汇总，并写入 `outputs/_install/last-install.json` 供 `easel doctor` 复述，安装本身仍以 0 退出。若希望这些问题直接让安装失败，设 `EASEL_SETUP_STRICT=1`。
+
+Windows 安装时，pip、npm 和 Chromium 的详细输出会保存到 `outputs/_install/logs/`；终端只显示阶段进度和耗时，失败时自动显示日志尾部。若配置发生变化，安装器会重启 Easel Gateway 以加载最新配置。
+
+在可交互的 PowerShell 终端中，安装器会启用轻量 TUI：使用 `↑/↓` 选择安装模式、模型服务和失败后的重试/跳过/放弃操作，按 Enter 确认。安装进度页默认收起详细安装消息，按 `↓` 展开、按 `↑` 收起，长耗时任务运行期间也会即时响应；每个页面都会显示操作提示，进度、日志尾部和结果都在彩色框内刷新。CI、输出重定向以及 `-NonInteractive` 会自动使用普通文本模式；如需主动关闭 TUI，可使用 `-Plain`。
 
 安装完成后，`easel` 命令安装在项目的 `.venv` 中。先激活虚拟环境再运行（每次新开终端都要先激活）：
 
